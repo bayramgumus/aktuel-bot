@@ -11,6 +11,7 @@ MANIFEST_FILE = os.path.join("output_media", "manifest.json")
 OUTPUT_DIR = "output_media"
 CURRENT_JOB_FILE = "current_job.json"
 QUEUE_FILE = "queue.json"
+HISTORY_FILE = "posted_history.json"
 
 GRAPH_API_VERSION = "v21.0"
 GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
@@ -279,6 +280,51 @@ def publish_story(ig_user_id, access_token, story_url):
     return published.get("id")
 
 
+def make_job_fingerprint(job_or_manifest):
+    if not isinstance(job_or_manifest, dict):
+        return ""
+    url = (job_or_manifest.get("url") or "").strip().lower()
+    title = (job_or_manifest.get("title") or "").strip().lower()
+    images = job_or_manifest.get("images") or []
+    first_img = str(images[0]).strip().lower() if images else ""
+    raw_key = f"{url}|{title}|{first_img}"
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def load_posted_history():
+    if not os.path.exists(HISTORY_FILE):
+        return []
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def record_job_as_posted(job_or_manifest):
+    fp = make_job_fingerprint(job_or_manifest)
+    if not fp:
+        return
+    history = load_posted_history()
+    existing_fps = {
+        item.get("fingerprint")
+        for item in history
+        if isinstance(item, dict) and item.get("fingerprint")
+    }
+    if fp in existing_fps:
+        return
+    history.append({
+        "fingerprint": fp,
+        "title": job_or_manifest.get("title", ""),
+        "url": job_or_manifest.get("url", ""),
+        "posted_at": int(time.time()),
+    })
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history[-500:], f, ensure_ascii=False, indent=2)
+    print(f"[GEÇMİŞ] Paylaşılan iş kaydedildi: {job_or_manifest.get('title', 'Broşür')}")
+
+
 def advance_queue_after_success():
     if os.path.exists(CURRENT_JOB_FILE):
         os.remove(CURRENT_JOB_FILE)
@@ -326,41 +372,3 @@ def run_publisher():
 
     if not post_files and not story_files:
         print("[YAYINCI] Paylaşılacak görsel bulunamadı.")
-        return
-
-    cfg = get_env_config()
-    if not cfg["ig_user_id"] or not cfg["ig_access_token"]:
-        print("[YAYINCI] IG_USER_ID veya IG_ACCESS_TOKEN tanımlı değil; paylaşım atlandı.")
-        return
-
-    if not cfg["media_base_url"]:
-        print("[YAYINCI] Genel medya URL tabanı bulunamadı.")
-        return
-
-    title = manifest.get("title") or "Güncel Aktüel Broşür"
-    duration = manifest.get("duration") or ""
-    url = manifest.get("url") or ""
-    caption = build_post_caption(title, duration, url)
-
-    post_urls = [to_public_media_url(p, cfg["media_base_url"]) for p in post_files]
-
-    if len(post_urls) == 1:
-        media_id = publish_single_photo(cfg["ig_user_id"], cfg["ig_access_token"], post_urls[0], caption)
-        print(f"[YAYINCI] Tekil gönderi yayınlandı. Media ID: {media_id}")
-    elif len(post_urls) > 1:
-        media_id = publish_carousel(cfg["ig_user_id"], cfg["ig_access_token"], post_urls, caption)
-        print(f"[YAYINCI] Karusel gönderi ({len(post_urls)} görsel) yayınlandı. Media ID: {media_id}")
-
-    total_stories = len(story_files)
-    for idx, story_file in enumerate(story_files, start=1):
-        story_url = to_public_media_url(story_file, cfg["media_base_url"])
-        story_media_id = publish_story(cfg["ig_user_id"], cfg["ig_access_token"], story_url)
-        print(f"[YAYINCI] Hikaye {idx}/{total_stories} yayınlandı. Story ID: {story_media_id}")
-        if idx < total_stories:
-            time.sleep(STORY_PUBLISH_DELAY_SEC)
-
-    advance_queue_after_success()
-
-
-if __name__ == "__main__":
-    run_publisher()
