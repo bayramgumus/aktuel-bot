@@ -39,6 +39,7 @@ SKIP_KEYWORDS = [
     "whatsapp",
     "play-store",
     "app-store",
+    "t.gif",
 ]
 
 
@@ -92,6 +93,24 @@ def fetch_html(url, timeout=20):
     return resp.text
 
 
+def is_brochure_detail_url(full_url):
+    parsed = urlparse(full_url)
+    if "akakce.com" not in parsed.netloc:
+        return False
+
+    path_parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if not path_parts or path_parts[0] != "brosurler":
+        return False
+
+    # /brosurler veya tek segmentli /brosurler/a101 gibi genel mağaza sayfalarını atla
+    if len(path_parts) < 2:
+        return False
+    if len(path_parts) == 2 and not re.search(r"-\d+", path_parts[1]):
+        return False
+
+    return True
+
+
 def extract_brochure_links(html):
     soup = BeautifulSoup(html, "html.parser")
     found = {}
@@ -99,15 +118,8 @@ def extract_brochure_links(html):
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
         full_url = urljoin(BASE_URL, href)
-        parsed = urlparse(full_url)
 
-        if "akakce.com" not in parsed.netloc:
-            continue
-        if full_url.rstrip("/") == BASE_URL.rstrip("/"):
-            continue
-        if "brosur" not in parsed.path.lower():
-            continue
-        if parsed.path.rstrip("/").endswith("/brosurler"):
+        if not is_brochure_detail_url(full_url):
             continue
 
         raw_text = " ".join(a.get_text(" ", strip=True).split())
@@ -167,7 +179,7 @@ def extract_brochure_images(detail_html, page_url):
         if not src and srcset:
             src = pick_best_from_srcset(srcset)
 
-        if not src or src.startswith("data:image") or "t.gif" in src:
+        if not src or src.startswith("data:image"):
             continue
 
         full_img = urljoin(page_url, src)
@@ -193,18 +205,21 @@ def extract_brochure_images(detail_html, page_url):
             seen_img.add(full_img)
             if "/_bro/" in full_img:
                 brochure_pages.append(full_img)
-            else:
+            elif "/im/m4/" not in full_img:
                 other_images.append(full_img)
 
-    images = brochure_pages + other_images
+    # Broşür sayfa görselleri varsa marka logoları gibi diğer görselleri karıştırma
+    if brochure_pages:
+        return brochure_pages
 
+    images = other_images
     if not images:
         og = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "og:image"})
         if og and og.get("content"):
             og_url = urljoin(page_url, og["content"].strip())
             if "/_bro/y/" in og_url:
                 og_url = upgrade_to_hq_brochure_url(og_url)
-            if not any(skip in og_url.lower() for skip in SKIP_KEYWORDS):
+            if not any(skip in og_url.lower() for skip in SKIP_KEYWORDS) and "/im/m4/" not in og_url:
                 images.append(og_url)
 
     return images
