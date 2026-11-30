@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -11,6 +12,7 @@ BASE_URL = "https://www.akakce.com/brosurler/"
 SEEN_FILE = "seen_brochures.json"
 QUEUE_FILE = "queue.json"
 CURRENT_JOB_FILE = "current_job.json"
+HISTORY_FILE = "posted_history.json"
 
 HEADERS = {
     "User-Agent": (
@@ -53,6 +55,34 @@ def load_json(filepath, default):
 def save_json(filepath, data):
     with open(filepath, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def make_job_fingerprint(job):
+    if not isinstance(job, dict):
+        return ""
+    url = (job.get("url") or "").strip().lower()
+    title = (job.get("title") or "").strip().lower()
+    images = job.get("images") or []
+    first_img = str(images[0]).strip().lower() if images else ""
+    raw_key = f"{url}|{title}|{first_img}"
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def load_posted_history_sets():
+    history = load_json(HISTORY_FILE, [])
+    fps = set()
+    urls = set()
+    if isinstance(history, list):
+        for item in history:
+            if not isinstance(item, dict):
+                continue
+            fp = (item.get("fingerprint") or "").strip()
+            u = (item.get("url") or "").strip().lower()
+            if fp:
+                fps.add(fp)
+            if u:
+                urls.add(u)
+    return fps, urls
 
 
 def fetch_html(url, timeout=20):
@@ -184,7 +214,20 @@ def run_scraper():
     print("[AVCI] Akakçe broşür taraması başlıyor...")
     seen = load_json(SEEN_FILE, {"urls": []})
     seen_set = set(seen.get("urls", []))
-    queue = load_json(QUEUE_FILE, [])
+    posted_fps, posted_urls = load_posted_history_sets()
+
+    raw_queue = load_json(QUEUE_FILE, [])
+    queue = []
+    queued_fps = set()
+    if isinstance(raw_queue, list):
+        for q_item in raw_queue:
+            q_fp = make_job_fingerprint(q_item)
+            if q_fp and (q_fp in posted_fps or q_fp in queued_fps):
+                print(f"[GEÇMİŞ/KUYRUK] Zaten paylaşılmış veya kuyrukta olan iş ayıklandı: {q_item.get('title', 'Broşür')}")
+                continue
+            if q_fp:
+                queued_fps.add(q_fp)
+            queue.append(q_item)
 
     try:
         main_html = fetch_html(BASE_URL)
@@ -198,7 +241,9 @@ def run_scraper():
     new_count = 0
     for item in candidates:
         url = item["url"]
-        if url in seen_set:
+        norm_url = url.strip().lower()
+
+        if url in seen_set or norm_url in posted_urls:
             continue
 
         seen_set.add(url)
@@ -221,6 +266,13 @@ def run_scraper():
             "images": images,
             "discovered_at": int(time.time()),
         }
+        fp = make_job_fingerprint(brochure_item)
+        if fp and (fp in posted_fps or fp in queued_fps):
+            print(f"[GEÇMİŞ] Daha önce paylaşılmış broşür atlandı: {item['title']}")
+            continue
+
+        if fp:
+            queued_fps.add(fp)
         queue.append(brochure_item)
         new_count += 1
 
