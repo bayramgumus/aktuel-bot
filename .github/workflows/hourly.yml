@@ -1,7 +1,6 @@
 name: Aktuel Broşür Botu
 
 on:
-  
   workflow_dispatch:
 
 permissions:
@@ -28,15 +27,15 @@ jobs:
       - name: Tasarım Fabrikası (Post ve Hikaye)
         run: python design_factory.py
 
-      - name: Kuyruk ve hafızayı kaydet
+      - name: Kuyruk ve hafızayı kaydet (Ön hazırlık)
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
           if git diff --staged --quiet; then
-            echo "Değişiklik yok."
+            echo "Ön hazırlıkta değişiklik yok."
           else
-            git commit -m "chore: saatlik broşür kuyruğu güncellendi"
+            git commit -m "chore: broşür ve medya dosyaları hazırlandı"
             git push
           fi
 
@@ -45,3 +44,15 @@ jobs:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
         run: python publisher.py
+
+      - name: Yayın sonrası kuyruk ve geçmişi repoya işle
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --staged --quiet; then
+            echo "Yayın sonrası kaydedilecek değişiklik yok."
+          else
+            git commit -m "chore: paylaşılan iş geçmişe işlendi ve kuyruk ilerletildi"
+            git push
+          fi
