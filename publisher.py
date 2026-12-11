@@ -359,6 +359,17 @@ def get_story_files(manifest):
     return []
 
 
+def load_current_job():
+    if not os.path.exists(CURRENT_JOB_FILE):
+        return {}
+    try:
+        with open(CURRENT_JOB_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def run_publisher():
     if not os.path.exists(MANIFEST_FILE):
         print("[YAYINCI] 'output_media/manifest.json' bulunamadı; paylaşım atlandı.")
@@ -372,3 +383,67 @@ def run_publisher():
 
     if not post_files and not story_files:
         print("[YAYINCI] Paylaşılacak görsel bulunamadı.")
+        return
+
+    job = load_current_job()
+    fp = make_job_fingerprint(job)
+    history = load_posted_history()
+    posted_fps = {
+        item.get("fingerprint")
+        for item in history
+        if isinstance(item, dict) and item.get("fingerprint")
+    }
+    if fp and fp in posted_fps:
+        print(f"[YAYINCI] Bu broşür daha önce paylaşılmış, atlanıyor: {job.get('title', 'Broşür')}")
+        advance_queue_after_success()
+        return
+
+    cfg = get_env_config()
+    if not cfg["ig_user_id"] or not cfg["ig_access_token"]:
+        raise RuntimeError("[YAYINCI] IG_USER_ID veya IG_ACCESS_TOKEN tanımlı değil.")
+    if not cfg["media_base_url"]:
+        raise RuntimeError("[YAYINCI] Medya taban URL'si (media_base_url) oluşturulamadı.")
+
+    title = (job.get("title") or manifest.get("title") or "Güncel Aktüel Broşür").strip()
+    duration = (job.get("duration") or manifest.get("duration") or "").strip()
+    url = (job.get("url") or manifest.get("url") or "").strip()
+    caption = build_post_caption(title, duration, url)
+
+    post_urls = [to_public_media_url(p, cfg["media_base_url"]) for p in post_files]
+    story_urls = [to_public_media_url(s, cfg["media_base_url"]) for s in story_files]
+
+    if post_urls:
+        if len(post_urls) == 1:
+            media_id = publish_single_photo(
+                cfg["ig_user_id"],
+                cfg["ig_access_token"],
+                post_urls[0],
+                caption,
+            )
+            print(f"[YAYINCI] Tekli gönderi paylaşıldı. ID: {media_id}")
+        else:
+            media_id = publish_carousel(
+                cfg["ig_user_id"],
+                cfg["ig_access_token"],
+                post_urls,
+                caption,
+            )
+            print(f"[YAYINCI] Carousel gönderi ({len(post_urls)} görsel) paylaşıldı. ID: {media_id}")
+
+    for idx, s_url in enumerate(story_urls, start=1):
+        if idx > 1 or post_urls:
+            time.sleep(STORY_PUBLISH_DELAY_SEC)
+        story_id = publish_story(
+            cfg["ig_user_id"],
+            cfg["ig_access_token"],
+            s_url,
+        )
+        print(f"[YAYINCI] Hikaye {idx}/{len(story_urls)} paylaşıldı. ID: {story_id}")
+
+    record_job_as_posted(job or manifest)
+    advance_queue_after_success()
+    print("[YAYINCI] Yayın ve kuyruk güncelleme işlemi başarıyla tamamlandı.")
+
+
+if __name__ == "__main__":
+    run_publisher()
