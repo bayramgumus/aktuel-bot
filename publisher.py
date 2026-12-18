@@ -14,7 +14,8 @@ QUEUE_FILE = "queue.json"
 HISTORY_FILE = "posted_history.json"
 
 GRAPH_API_VERSION = "v21.0"
-GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+FACEBOOK_GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+INSTAGRAM_GRAPH_BASE_URL = f"https://graph.instagram.com/{GRAPH_API_VERSION}"
 STORY_PUBLISH_DELAY_SEC = 3
 
 BASE_DISCOVERY_TAGS = [
@@ -87,6 +88,7 @@ CATEGORY_KEYWORDS = {
 def get_env_config():
     ig_user_id = (os.getenv("IG_USER_ID") or "").strip()
     ig_access_token = (os.getenv("IG_ACCESS_TOKEN") or "").strip()
+    preferred_host = (os.getenv("IG_GRAPH_HOST") or "auto").strip().lower()
     repo = (os.getenv("GITHUB_REPOSITORY") or "").strip()
     branch = (os.getenv("GITHUB_REF_NAME") or "main").strip()
     raw_base_url = (os.getenv("PUBLIC_MEDIA_BASE_URL") or "").strip().rstrip("/")
@@ -97,6 +99,7 @@ def get_env_config():
     return {
         "ig_user_id": ig_user_id,
         "ig_access_token": ig_access_token,
+        "preferred_host": preferred_host,
         "media_base_url": raw_base_url,
     }
 
@@ -167,27 +170,76 @@ def build_post_caption(title, duration="", url=""):
     return caption[:2200]
 
 
-def api_post(endpoint, params):
-    url = f"{GRAPH_BASE_URL}/{endpoint.lstrip('/')}"
+def resolve_graph_target(ig_user_id, access_token, preferred_host="auto"):
+    candidates = []
+    if preferred_host in ("instagram", "ig"):
+        candidates = [("instagram", INSTAGRAM_GRAPH_BASE_URL)]
+    elif preferred_host in ("facebook", "fb"):
+        candidates = [("facebook", FACEBOOK_GRAPH_BASE_URL)]
+    else:
+        candidates = [
+            ("instagram", INSTAGRAM_GRAPH_BASE_URL),
+            ("facebook", FACEBOOK_GRAPH_BASE_URL),
+        ]
+
+    for host_name, base_url in candidates:
+        try:
+            fields = "id,user_id,username" if host_name == "instagram" else "id,name"
+            resp = requests.get(
+                f"{base_url}/me",
+                params={"fields": fields, "access_token": access_token},
+                timeout=20,
+            )
+            data = resp.json() if resp.content else {}
+            if resp.ok and "error" not in data:
+                resolved_id = str(
+                    data.get("user_id") or data.get("id") or ig_user_id
+                ).strip()
+                username = data.get("username") or data.get("name") or ""
+                print(
+                    f"[API TESPİT] Host: {host_name} ({base_url}) | "
+                    f"Hesap: {username or '-'} | ID: {resolved_id}"
+                )
+                if ig_user_id and resolved_id and ig_user_id != resolved_id:
+                    print(
+                        f"[UYARI] IG_USER_ID ({ig_user_id}) ile /me ID'si ({resolved_id}) "
+                        f"farklı; {resolved_id} kullanılıyor."
+                    )
+                return base_url, resolved_id or ig_user_id
+        except Exception as exc:
+            print(f"[API TESPİT] {host_name} kontrolü atlandı: {exc}")
+
+    fallback_base = (
+        INSTAGRAM_GRAPH_BASE_URL
+        if preferred_host in ("instagram", "ig")
+        else FACEBOOK_GRAPH_BASE_URL
+    )
+    print(f"[API TESPİT] /me yanıt vermedi; varsayılan {fallback_base} kullanılıyor.")
+    return fallback_base, ig_user_id
+
+
+def api_post(base_url, endpoint, params):
+    url = f"{base_url}/{endpoint.lstrip('/')}"
     resp = requests.post(url, data=params, timeout=45)
     data = resp.json() if resp.content else {}
     if not resp.ok or "error" in data:
-        raise RuntimeError(f"Instagram API hatası ({endpoint}): {data}")
+        raise RuntimeError(f"Instagram API hatası ({url}): {data}")
     return data
 
 
-def api_get(endpoint, params):
-    url = f"{GRAPH_BASE_URL}/{endpoint.lstrip('/')}"
+def api_get(base_url, endpoint, params):
+    url = f"{base_url}/{endpoint.lstrip('/')}"
     resp = requests.get(url, params=params, timeout=30)
     data = resp.json() if resp.content else {}
     if not resp.ok or "error" in data:
-        raise RuntimeError(f"Instagram API GET hatası ({endpoint}): {data}")
+        raise RuntimeError(f"Instagram API GET hatası ({url}): {data}")
     return data
 
 
-def wait_until_container_ready(creation_id, access_token, max_attempts=12, delay=4):
+def wait_until_container_ready(base_url, creation_id, access_token, max_attempts=12, delay=4):
     for _ in range(max_attempts):
         status = api_get(
+            base_url,
             creation_id,
             {"fields": "status_code,status", "access_token": access_token},
         )
@@ -199,8 +251,9 @@ def wait_until_container_ready(creation_id, access_token, max_attempts=12, delay
         time.sleep(delay)
 
 
-def publish_single_photo(ig_user_id, access_token, image_url, caption):
+def publish_single_photo(base_url, ig_user_id, access_token, image_url, caption):
     container = api_post(
+        base_url,
         f"{ig_user_id}/media",
         {
             "image_url": image_url,
@@ -209,9 +262,10 @@ def publish_single_photo(ig_user_id, access_token, image_url, caption):
         },
     )
     creation_id = container["id"]
-    wait_until_container_ready(creation_id, access_token)
+    wait_until_container_ready(base_url, creation_id, access_token)
 
     published = api_post(
+        base_url,
         f"{ig_user_id}/media_publish",
         {
             "creation_id": creation_id,
@@ -221,10 +275,11 @@ def publish_single_photo(ig_user_id, access_token, image_url, caption):
     return published.get("id")
 
 
-def publish_carousel(ig_user_id, access_token, image_urls, caption):
+def publish_carousel(base_url, ig_user_id, access_token, image_urls, caption):
     child_ids = []
     for img_url in image_urls[:10]:
         child = api_post(
+            base_url,
             f"{ig_user_id}/media",
             {
                 "image_url": img_url,
@@ -233,10 +288,11 @@ def publish_carousel(ig_user_id, access_token, image_urls, caption):
             },
         )
         child_id = child["id"]
-        wait_until_container_ready(child_id, access_token)
+        wait_until_container_ready(base_url, child_id, access_token)
         child_ids.append(child_id)
 
     carousel = api_post(
+        base_url,
         f"{ig_user_id}/media",
         {
             "media_type": "CAROUSEL",
@@ -246,9 +302,10 @@ def publish_carousel(ig_user_id, access_token, image_urls, caption):
         },
     )
     carousel_id = carousel["id"]
-    wait_until_container_ready(carousel_id, access_token)
+    wait_until_container_ready(base_url, carousel_id, access_token)
 
     published = api_post(
+        base_url,
         f"{ig_user_id}/media_publish",
         {
             "creation_id": carousel_id,
@@ -258,8 +315,9 @@ def publish_carousel(ig_user_id, access_token, image_urls, caption):
     return published.get("id")
 
 
-def publish_story(ig_user_id, access_token, story_url):
+def publish_story(base_url, ig_user_id, access_token, story_url):
     container = api_post(
+        base_url,
         f"{ig_user_id}/media",
         {
             "image_url": story_url,
@@ -268,9 +326,10 @@ def publish_story(ig_user_id, access_token, story_url):
         },
     )
     story_id = container["id"]
-    wait_until_container_ready(story_id, access_token)
+    wait_until_container_ready(base_url, story_id, access_token)
 
     published = api_post(
+        base_url,
         f"{ig_user_id}/media_publish",
         {
             "creation_id": story_id,
@@ -404,6 +463,12 @@ def run_publisher():
     if not cfg["media_base_url"]:
         raise RuntimeError("[YAYINCI] Medya taban URL'si (media_base_url) oluşturulamadı.")
 
+    base_url, active_ig_user_id = resolve_graph_target(
+        cfg["ig_user_id"],
+        cfg["ig_access_token"],
+        cfg["preferred_host"],
+    )
+
     title = (job.get("title") or manifest.get("title") or "Güncel Aktüel Broşür").strip()
     duration = (job.get("duration") or manifest.get("duration") or "").strip()
     url = (job.get("url") or manifest.get("url") or "").strip()
@@ -415,7 +480,8 @@ def run_publisher():
     if post_urls:
         if len(post_urls) == 1:
             media_id = publish_single_photo(
-                cfg["ig_user_id"],
+                base_url,
+                active_ig_user_id,
                 cfg["ig_access_token"],
                 post_urls[0],
                 caption,
@@ -423,7 +489,8 @@ def run_publisher():
             print(f"[YAYINCI] Tekli gönderi paylaşıldı. ID: {media_id}")
         else:
             media_id = publish_carousel(
-                cfg["ig_user_id"],
+                base_url,
+                active_ig_user_id,
                 cfg["ig_access_token"],
                 post_urls,
                 caption,
@@ -434,7 +501,8 @@ def run_publisher():
         if idx > 1 or post_urls:
             time.sleep(STORY_PUBLISH_DELAY_SEC)
         story_id = publish_story(
-            cfg["ig_user_id"],
+            base_url,
+            active_ig_user_id,
             cfg["ig_access_token"],
             s_url,
         )
