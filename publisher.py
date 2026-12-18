@@ -170,6 +170,35 @@ def build_post_caption(title, duration="", url=""):
     return caption[:2200]
 
 
+def find_linked_instagram_account_id(base_url, access_token):
+    try:
+        resp = requests.get(
+            f"{base_url}/me/accounts",
+            params={
+                "fields": "id,name,instagram_business_account{id,username}",
+                "access_token": access_token,
+            },
+            timeout=25,
+        )
+        data = resp.json() if resp.content else {}
+        if not resp.ok or "error" in data:
+            return ""
+        for page in data.get("data") or []:
+            ig_acc = page.get("instagram_business_account") or {}
+            ig_id = str(ig_acc.get("id") or "").strip()
+            if ig_id:
+                ig_user = ig_acc.get("username") or ""
+                page_name = page.get("name") or ""
+                print(
+                    f"[IG TESPİT] Sayfa: {page_name or '-'} | "
+                    f"IG Kullanıcı: {ig_user or '-'} | IG ID: {ig_id}"
+                )
+                return ig_id
+    except Exception as exc:
+        print(f"[IG TESPİT] /me/accounts kontrolü atlandı: {exc}")
+    return ""
+
+
 def resolve_graph_target(ig_user_id, access_token, preferred_host="auto"):
     candidates = []
     if preferred_host in ("instagram", "ig"):
@@ -192,20 +221,31 @@ def resolve_graph_target(ig_user_id, access_token, preferred_host="auto"):
             )
             data = resp.json() if resp.content else {}
             if resp.ok and "error" not in data:
-                resolved_id = str(
-                    data.get("user_id") or data.get("id") or ig_user_id
-                ).strip()
-                username = data.get("username") or data.get("name") or ""
+                me_id = str(data.get("user_id") or data.get("id") or "").strip()
+                label = data.get("username") or data.get("name") or ""
                 print(
                     f"[API TESPİT] Host: {host_name} ({base_url}) | "
-                    f"Hesap: {username or '-'} | ID: {resolved_id}"
+                    f"/me: {label or '-'} | ID: {me_id}"
                 )
-                if ig_user_id and resolved_id and ig_user_id != resolved_id:
+
+                if host_name == "instagram" and me_id:
+                    return base_url, me_id
+
+                linked_ig_id = find_linked_instagram_account_id(base_url, access_token)
+                if linked_ig_id:
+                    if ig_user_id and ig_user_id != linked_ig_id:
+                        print(
+                            f"[UYARI] IG_USER_ID ({ig_user_id}) bağlı IG ID'si "
+                            f"({linked_ig_id}) ile farklı; {linked_ig_id} kullanılıyor."
+                        )
+                    return base_url, linked_ig_id
+
+                if ig_user_id:
                     print(
-                        f"[UYARI] IG_USER_ID ({ig_user_id}) ile /me ID'si ({resolved_id}) "
-                        f"farklı; {resolved_id} kullanılıyor."
+                        f"[UYARI] /me System User döndü; üzerine yazılmadı, "
+                        f"Secret'taki IG_USER_ID ({ig_user_id}) kullanılıyor."
                     )
-                return base_url, resolved_id or ig_user_id
+                    return base_url, ig_user_id
         except Exception as exc:
             print(f"[API TESPİT] {host_name} kontrolü atlandı: {exc}")
 
