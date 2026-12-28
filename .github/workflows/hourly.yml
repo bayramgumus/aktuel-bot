@@ -24,7 +24,7 @@ jobs:
         run: pip install requests beautifulsoup4 pillow
 
       - name: Avcı Modülü (Akakçe Tarama)
-        run: python scraper.py urls.json urls.json 10
+        run: python scraper.py queue.json queue.json 10
 
       - name: Tasarım Fabrikası (Post ve Hikaye)
         run: python design_factory.py
