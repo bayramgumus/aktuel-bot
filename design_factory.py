@@ -41,12 +41,8 @@ BAD_TOKENS = ("sprite", "icon", "logo", "avatar", "banner-ad", "favicon", "/m/w"
 def normalize_tr(text):
     t = str(text or "").lower().replace("i̇", "i").replace("İ", "i")
     return (
-        t.replace("ş", "s")
-        .replace("ı", "i")
-        .replace("ç", "c")
-        .replace("ğ", "g")
-        .replace("ü", "u")
-        .replace("ö", "o")
+        t.replace("ş", "s").replace("ı", "i").replace("ç", "c")
+        .replace("ğ", "g").replace("ü", "u").replace("ö", "o")
     )
 
 
@@ -87,6 +83,11 @@ def clean_title(raw_title):
     return text[:70] if text else "Güncel Aktüel Broşür"
 
 
+def extract_brochure_id(page_url):
+    m = re.search(r"-(\d+)/?(?:[?#].*)?$", str(page_url or ""))
+    return m.group(1) if m else ""
+
+
 def extract_market_key(page_url, title=""):
     path = urlparse(page_url or "").path.lower()
     slug = path.rstrip("/").split("/")[-1]
@@ -98,13 +99,15 @@ def extract_market_key(page_url, title=""):
     return ""
 
 
-def is_same_brochure_url(img_url, page_url, market_key):
+def is_same_brochure_url(img_url, page_url, market_key, brochure_id=""):
     low = img_url.lower()
     if any(bad in low for bad in BAD_TOKENS):
         return False
 
-    if "/_bro/" in low:
-        return True
+    if brochure_id and "/_bro/" in low:
+        id_tokens = re.findall(r"/(\d{4,6})/", low)
+        if id_tokens and brochure_id not in id_tokens:
+            return False
 
     page_path = urlparse(page_url or "").path.strip("/")
     slug = page_path.split("/")[-1].lower() if page_path else ""
@@ -118,7 +121,7 @@ def is_same_brochure_url(img_url, page_url, market_key):
                 if not any(norm_m in tok for tok in slug_tokens):
                     return False
 
-    return low.endswith((".jpg", ".jpeg", ".png", ".webp"))
+    return "/_bro/" in low or low.endswith((".jpg", ".jpeg", ".png", ".webp"))
 
 
 def extract_page_images_and_title(page_url):
@@ -138,6 +141,7 @@ def extract_page_images_and_title(page_url):
         page_title = og_title["content"].strip()
 
     market_key = extract_market_key(page_url, page_title)
+    brochure_id = extract_brochure_id(page_url)
     bro_urls, other_urls, seen = [], [], set()
 
     def add_url(raw):
@@ -148,7 +152,7 @@ def extract_page_images_and_title(page_url):
             cleaned = "https:" + cleaned
         u = urljoin(page_url, cleaned).split("?", 1)[0]
         u = re.sub(r"[\"'\s<>\\,;]+$", "", u)
-        if not u or u in seen or not is_same_brochure_url(u, page_url, market_key):
+        if not u or u in seen or not is_same_brochure_url(u, page_url, market_key, brochure_id):
             return
         seen.add(u)
         if "/_bro/" in u.lower():
@@ -156,12 +160,10 @@ def extract_page_images_and_title(page_url):
         else:
             other_urls.append(u)
 
-    # 1) HTML/JSON içindeki tüm /_bro/ görsellerini her zaman tara
     unescaped = resp.text.replace("\\/", "/")
     for match in re.findall(r"(?:https?:)?//[^\"'\s<>\\]+/_bro/[^\"'\s<>\\]+|/_bro/[^\"'\s<>\\]+", unescaped):
         add_url(match)
 
-    # 2) Galeri ve img etiketlerini de tara
     main_container = soup.select_one("[class*='bro'], [class*='gallery'], [class*='slider'], main") or soup
     for img in main_container.find_all("img"):
         for attr in ("data-src", "data-lazy", "data-original", "src"):
@@ -169,22 +171,36 @@ def extract_page_images_and_title(page_url):
             if val and not val.startswith("data:"):
                 add_url(val)
 
-    # 3) Yedek olarak og:image ekle
-    og_img = soup.find("meta", property="og:image")
-    if og_img and og_img.get("content"):
-        add_url(og_img["content"])
-
     urls = bro_urls if bro_urls else other_urls
-    print(f"[TASARIM] Sayfadan bulundu -> _bro: {len(bro_urls)} | diğer: {len(other_urls)}")
+    print(f"[TASARIM] Sayfadan bulundu -> _bro: {len(bro_urls)} | diğer: {len(other_urls)} | id: {brochure_id or '-'}")
     return page_title, urls
+
+
+def dhash(img, hash_size=8):
+    gray = img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
+    px = list(gray.getdata())
+    bits = []
+    for r in range(hash_size):
+        row = px[r * (hash_size + 1):(r + 1) * (hash_size + 1)]
+        bits.extend(1 if row[c] > row[c + 1] else 0 for c in range(hash_size))
+    return int("".join(str(b) for b in bits), 2)
+
+
+def is_duplicate_dhash(img, seen_hashes, max_dist=6):
+    h = dhash(img)
+    for prev in seen_hashes:
+        if (h ^ prev).bit_count() <= max_dist:
+            return True
+    seen_hashes.append(h)
+    return False
 
 
 def _fetch_single_image(full_url):
     resp = requests.get(full_url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
     img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-    if img.width < 220 or img.height < 220:
-        raise ValueError(f"Görsel çok küçük ({img.width}x{img.height}), atlandı.")
+    if img.width < 600 or img.height < 600:
+        raise ValueError(f"Görsel düşük çözünürlüklü ({img.width}x{img.height}), atlandı.")
     return img
 
 
@@ -286,23 +302,22 @@ def run_design_factory():
 
     title = clean_title(raw_title)
     market_key = extract_market_key(page_url, title)
+    brochure_id = extract_brochure_id(page_url)
 
     filtered_images, seen_urls = [], set()
     for u in raw_images:
         clean_u = str(u or "").strip()
-        if not clean_u or clean_u in seen_urls or not is_same_brochure_url(clean_u, page_url, market_key):
+        if not clean_u or clean_u in seen_urls or not is_same_brochure_url(clean_u, page_url, market_key, brochure_id):
             continue
         seen_urls.add(clean_u)
         filtered_images.append(clean_u)
 
-    downloaded, seen_hashes = [], set()
+    downloaded, seen_hashes = [], []
     for img_url in filtered_images[:30]:
         try:
             img = download_image(img_url, page_url)
-            digest = hashlib.sha256(img.resize((128, 128)).tobytes()).hexdigest()
-            if digest in seen_hashes:
+            if is_duplicate_dhash(img, seen_hashes):
                 continue
-            seen_hashes.add(digest)
             downloaded.append(img)
             if len(downloaded) >= 10:
                 break
