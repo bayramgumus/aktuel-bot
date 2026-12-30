@@ -46,8 +46,14 @@ jobs:
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
-          IG_GRAPH_HOST: ${{ vars.IG_GRAPH_HOST || 'instagram' }}
-        run: python publisher.py
+          IG_GRAPH_HOST: ${{ vars.IG_GRAPH_HOST }}
+        run: |
+          echo "IG_USER_ID_LEN=${#IG_USER_ID} | IG_TOKEN_LEN=${#IG_ACCESS_TOKEN} | HOST=${IG_GRAPH_HOST:-instagram}"
+          if [ -z "$IG_ACCESS_TOKEN" ]; then
+            echo "::error::IG_ACCESS_TOKEN boş veya tanımlı değil."
+            exit 1
+          fi
+          python publisher.py
 
       - name: Yayın sonrası kuyruk ve geçmişi repoya işle
         run: |
