@@ -90,17 +90,18 @@ def is_same_brochure_url(img_url, page_url, market_key):
     if any(bad in low for bad in ("sprite", "icon", "logo", "avatar", "banner-ad")):
         return False
 
+    if "/_bro/" in low:
+        return True
+
     page_path = urlparse(page_url or "").path.strip("/")
     slug = page_path.split("/")[-1].lower() if page_path else ""
     slug_tokens = [t for t in re.split(r"[-_/]+", slug) if len(t) >= 4 and not t.isdigit()]
 
-    # Broşür dizininde market adı varsa farklı market URL'lerini ele
     if market_key:
         norm_low = low.replace("ş", "s").replace("ı", "i").replace("ç", "c")
         for m in KNOWN_MARKETS:
             norm_m = m.replace("ş", "s").replace("ı", "i").replace("ç", "c")
             if norm_m != market_key and re.search(rf"(^|[^a-z0-9]){re.escape(norm_m)}([^a-z0-9]|$)", norm_low):
-                # Kendi slug'ında da geçiyorsa (ör. bim-aktuel) atlama
                 if not any(norm_m in tok for tok in slug_tokens):
                     return False
     return True
