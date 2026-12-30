@@ -16,7 +16,7 @@ HISTORY_FILE = "posted_history.json"
 GRAPH_API_VERSION = "v21.0"
 FACEBOOK_GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 INSTAGRAM_GRAPH_BASE_URL = f"https://graph.instagram.com/{GRAPH_API_VERSION}"
-STORY_PUBLISH_DELAY_SEC = 3
+STORY_PUBLISH_DELAY_SEC = 8
 
 BASE_DISCOVERY_TAGS = [
     "#aktüelürünler",
@@ -83,6 +83,22 @@ CATEGORY_KEYWORDS = {
     "giyim": ["#moda", "#giyim"],
     "kozmetik": ["#kozmetik", "#bakım"],
 }
+
+
+def fix_mojibake(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = text.strip()
+    if any(ch in cleaned for ch in ("Ã", "Ä", "Å", "Â")):
+        try:
+            candidate = cleaned.encode("latin-1").decode("utf-8")
+            if candidate:
+                cleaned = candidate
+        except Exception:
+            pass
+    cleaned = re.sub(r"\s*\|\s*Akakçe.*$", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\s+Akt[üu]?el?\s*$", "", cleaned, flags=re.IGNORECASE).strip()
+    return cleaned
 
 
 def get_env_config():
@@ -157,14 +173,16 @@ def build_growth_hashtags(title, duration=""):
 
 
 def build_post_caption(title, duration="", url=""):
-    lines = [f"✨ {title}"]
-    if duration:
-        lines.append(f"🗓️ Geçerlilik: {duration}")
+    clean_title = fix_mojibake(title) or "Güncel Aktüel Broşür"
+    clean_duration = fix_mojibake(duration)
+    lines = [f"✨ {clean_title}"]
+    if clean_duration:
+        lines.append(f"🗓️ Geçerlilik: {clean_duration}")
     lines.append("")
     lines.append("Fırsatları kaçırmamak için kaydet 📌, ihtiyacın olanı paylaş 🔁")
     lines.append("Güncel katalog ve yeni broşürler için sayfamızı takip et 👇")
 
-    hashtags = build_growth_hashtags(title, duration)
+    hashtags = build_growth_hashtags(clean_title, clean_duration)
     if hashtags:
         lines.append("")
         lines.append(hashtags)
@@ -281,7 +299,8 @@ def api_get(base_url, endpoint, params):
     return data
 
 
-def wait_until_container_ready(base_url, creation_id, access_token, max_attempts=12, delay=4):
+def wait_until_container_ready(base_url, creation_id, access_token, max_attempts=15, delay=5):
+    saw_status = False
     for _ in range(max_attempts):
         status = api_get(
             base_url,
@@ -289,10 +308,14 @@ def wait_until_container_ready(base_url, creation_id, access_token, max_attempts
             {"fields": "status_code,status", "access_token": access_token},
         )
         code = (status.get("status_code") or "").upper()
-        if code in ("FINISHED", "PUBLISHED", ""):
+        if code in ("FINISHED", "PUBLISHED"):
             return
         if code in ("ERROR", "EXPIRED"):
             raise RuntimeError(f"Medya konteyneri hataya düştü ({creation_id}): {status}")
+        if code:
+            saw_status = True
+        time.sleep(delay)
+    if not saw_status:
         time.sleep(delay)
 
 
@@ -373,22 +396,33 @@ def publish_story(base_url, ig_user_id, access_token, story_url):
     story_id = container["id"]
     wait_until_container_ready(base_url, story_id, access_token)
 
-    published = api_post(
-        base_url,
-        f"{ig_user_id}/media_publish",
-        {
-            "creation_id": story_id,
-            "access_token": access_token,
-        },
-    )
-    return published.get("id")
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            published = api_post(
+                base_url,
+                f"{ig_user_id}/media_publish",
+                {
+                    "creation_id": story_id,
+                    "access_token": access_token,
+                },
+            )
+            return published.get("id")
+        except RuntimeError as exc:
+            last_err = exc
+            msg = str(exc)
+            if "2207006" in msg or "Medya bulunamadı" in msg or "does not exist" in msg:
+                time.sleep(6 * attempt)
+                continue
+            raise
+    raise last_err
 
 
 def make_job_fingerprint(job_or_manifest):
     if not isinstance(job_or_manifest, dict):
         return ""
     url = (job_or_manifest.get("url") or "").strip().lower()
-    title = (job_or_manifest.get("title") or "").strip().lower()
+    title = fix_mojibake(job_or_manifest.get("title") or "").lower()
     images = job_or_manifest.get("images") or []
     first_img = str(images[0]).strip().lower() if images else ""
     raw_key = f"{url}|{title}|{first_img}"
@@ -418,15 +452,16 @@ def record_job_as_posted(job_or_manifest):
     }
     if fp in existing_fps:
         return
+    clean_title = fix_mojibake(job_or_manifest.get("title", ""))
     history.append({
         "fingerprint": fp,
-        "title": job_or_manifest.get("title", ""),
+        "title": clean_title,
         "url": job_or_manifest.get("url", ""),
         "posted_at": int(time.time()),
     })
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
         json.dump(history[-500:], f, ensure_ascii=False, indent=2)
-    print(f"[GEÇMİŞ] Paylaşılan iş kaydedildi: {job_or_manifest.get('title', 'Broşür')}")
+    print(f"[GEÇMİŞ] Paylaşılan iş kaydedildi: {clean_title or 'Broşür'}")
 
 
 def advance_queue_after_success():
@@ -499,7 +534,7 @@ def run_publisher():
         return
 
     job = load_current_job()
-    fp = make_job_fingerprint(job)
+    fp = make_job_fingerprint(job or manifest)
     history = load_posted_history()
     posted_fps = {
         item.get("fingerprint")
@@ -523,8 +558,8 @@ def run_publisher():
         cfg["preferred_host"],
     )
 
-    title = (job.get("title") or manifest.get("title") or "Güncel Aktüel Broşür").strip()
-    duration = (job.get("duration") or manifest.get("duration") or "").strip()
+    title = fix_mojibake(job.get("title") or manifest.get("title") or "Güncel Aktüel Broşür")
+    duration = fix_mojibake(job.get("duration") or manifest.get("duration") or "")
     url = (job.get("url") or manifest.get("url") or "").strip()
     caption = build_post_caption(title, duration, url)
 
@@ -554,13 +589,20 @@ def run_publisher():
     for idx, s_url in enumerate(story_urls, start=1):
         if idx > 1 or post_urls:
             time.sleep(STORY_PUBLISH_DELAY_SEC)
-        story_id = publish_story(
-            base_url,
-            active_ig_user_id,
-            cfg["ig_access_token"],
-            s_url,
-        )
-        print(f"[YAYINCI] Hikaye {idx}/{len(story_urls)} paylaşıldı. ID: {story_id}")
+        try:
+            story_id = publish_story(
+                base_url,
+                active_ig_user_id,
+                cfg["ig_access_token"],
+                s_url,
+            )
+            print(f"[YAYINCI] Hikaye {idx}/{len(story_urls)} paylaşıldı. ID: {story_id}")
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "2207006" in msg or "Medya bulunamadı" in msg or "does not exist" in msg:
+                print(f"[UYARI] Hikaye {idx}/{len(story_urls)} atlandı ({msg})")
+                continue
+            raise
 
     record_job_as_posted(job or manifest)
     advance_queue_after_success()
