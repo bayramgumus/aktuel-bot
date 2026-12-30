@@ -87,7 +87,10 @@ CATEGORY_KEYWORDS = {
 
 def get_env_config():
     ig_user_id = (os.getenv("IG_USER_ID") or "").strip()
-    ig_access_token = (os.getenv("IG_ACCESS_TOKEN") or "").strip()
+    ig_access_token = (os.getenv("IG_ACCESS_TOKEN") or "").strip().strip('"').strip("'")
+    if ig_access_token.lower().startswith("bearer "):
+        ig_access_token = ig_access_token[7:].strip()
+
     preferred_host = (os.getenv("IG_GRAPH_HOST") or "auto").strip().lower()
     repo = (os.getenv("GITHUB_REPOSITORY") or "").strip()
     branch = (os.getenv("GITHUB_REF_NAME") or "main").strip()
@@ -246,6 +249,8 @@ def resolve_graph_target(ig_user_id, access_token, preferred_host="auto"):
                         f"Secret'taki IG_USER_ID ({ig_user_id}) kullanılıyor."
                     )
                     return base_url, ig_user_id
+            else:
+                print(f"[API TESPİT] {host_name} /me hatası: {data}")
         except Exception as exc:
             print(f"[API TESPİT] {host_name} kontrolü atlandı: {exc}")
 
@@ -437,7 +442,16 @@ def advance_queue_after_success():
     if os.path.exists(QUEUE_FILE):
         with open(QUEUE_FILE, "r", encoding="utf-8") as f:
             queue = json.load(f)
-        if isinstance(queue, list) and queue:
+
+        if isinstance(queue, dict) and isinstance(queue.get("urls"), list) and queue["urls"]:
+            next_url = queue["urls"].pop(0)
+            next_job = {"url": next_url}
+            with open(CURRENT_JOB_FILE, "w", encoding="utf-8") as f:
+                json.dump(next_job, f, ensure_ascii=False, indent=2)
+            with open(QUEUE_FILE, "w", encoding="utf-8") as f:
+                json.dump(queue, f, ensure_ascii=False, indent=2)
+            print(f"[KUYRUK] Sıradaki iş yüklendi: {next_url}")
+        elif isinstance(queue, list) and queue:
             next_job = queue.pop(0)
             with open(CURRENT_JOB_FILE, "w", encoding="utf-8") as f:
                 json.dump(next_job, f, ensure_ascii=False, indent=2)
