@@ -1,8 +1,29 @@
+from __future__ import annotations
+
 import json
 import re
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import urljoin
+
+import requests
+from bs4 import BeautifulSoup
+
+AKAKCE_URL = "https://www.akakce.com/brosurler/"
+DEFAULT_QUEUE_PATH = Path("queue.json")
+DEFAULT_SEEN_PATH = Path("seen_brochures.json")
+DEFAULT_JOB_PATH = Path("current_job.json")
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+}
 
 BROCHURE_RE = re.compile(r"/brosurler/([a-z0-9-]+)-(\d+)/?$")
 DATE_RE = re.compile(
@@ -73,38 +94,117 @@ def filter_recent_urls(
     return [url for url, _ in ordered]
 
 
-def save_filtered_urls(
-    input_json: str | Path,
-    output_json: str | Path | None = None,
+def load_url_list(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        items = data.get("urls", [])
+    elif isinstance(data, list):
+        items = data
+    else:
+        return []
+    return [str(u).strip() for u in items if str(u).strip()]
+
+
+def load_seen_urls(path: Path = DEFAULT_SEEN_PATH) -> set[str]:
+    if not path.exists():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    if isinstance(data, dict):
+        items = data.get("urls", data.get("seen", []))
+    elif isinstance(data, list):
+        items = data
+    else:
+        return set()
+    return {str(u).strip() for u in items if str(u).strip()}
+
+
+def fetch_akakce_urls(timeout: int = 25) -> list[str]:
+    """Akakçe broşürler sayfasından canlı URL listesi çeker."""
+    try:
+        resp = requests.get(AKAKCE_URL, headers=HEADERS, timeout=timeout)
+        resp.raise_for_status()
+    except Exception as exc:
+        print(f"[AVCI] Canlı çekme hatası: {exc}")
+        return []
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    urls: list[str] = []
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if "/brosurler/" not in href:
+            continue
+        full_url = urljoin(AKAKCE_URL, href).split("?", 1)[0]
+        if full_url not in urls:
+            urls.append(full_url)
+    return urls
+
+
+def write_current_job(urls: list[str], job_path: Path = DEFAULT_JOB_PATH) -> None:
+    if not urls:
+        return
+    next_url = urls[0]
+    match = BROCHURE_RE.search(next_url)
+    slug = match.group(1) if match else next_url.rstrip("/").split("/")[-1]
+    brochure_id = match.group(2) if match else ""
+    dt = extract_brochure_date(next_url)
+
+    job_payload = {
+        "url": next_url,
+        "slug": slug,
+        "brochure_id": brochure_id,
+        "date": dt.strftime("%Y-%m-%d") if dt else None,
+        "selected_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    job_path.write_text(
+        json.dumps(job_payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def run(
+    queue_path: Path = DEFAULT_QUEUE_PATH,
+    output_path: Path = DEFAULT_QUEUE_PATH,
     max_age_days: int = 10,
+    seen_path: Path = DEFAULT_SEEN_PATH,
+    job_path: Path = DEFAULT_JOB_PATH,
 ) -> list[str]:
-    """JSON dosyasındaki URL listesini temizleyip (isteğe bağlı) üzerine yazar."""
-    input_path = Path(input_json)
-    data = json.loads(input_path.read_text(encoding="utf-8"))
+    live_urls = fetch_akakce_urls()
+    source_urls = live_urls if live_urls else load_url_list(queue_path)
 
-    raw_urls = data.get("urls", []) if isinstance(data, dict) else data
-    filtered = filter_recent_urls(raw_urls, max_age_days=max_age_days)
+    recent_urls = filter_recent_urls(source_urls, max_age_days=max_age_days)
+    seen_urls = load_seen_urls(seen_path)
+    fresh_urls = [u for u in recent_urls if u not in seen_urls]
 
-    target_path = Path(output_json) if output_json else input_path
-    payload = {"urls": filtered} if isinstance(data, dict) else filtered
-    target_path.write_text(
+    payload = {
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "source": "live" if live_urls else "queue_fallback",
+        "urls": fresh_urls,
+    }
+    output_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    return filtered
+    write_current_job(fresh_urls, job_path=job_path)
+
+    print(
+        f"[AVCI] Canlı: {len(live_urls)} | Güncel: {len(recent_urls)} | "
+        f"Yeni kuyruk (Güncel broşür sayısı): {len(fresh_urls)}"
+    )
+    for item in fresh_urls[:15]:
+        print(item)
+    return fresh_urls
 
 
 if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) < 2:
-        raise SystemExit("Kullanım: python scraper.py <urls.json> [cikti.json] [max_age_days]")
-
-    src = sys.argv[1]
-    dst = sys.argv[2] if len(sys.argv) >= 3 else None
+    src = Path(sys.argv[1]) if len(sys.argv) >= 2 else DEFAULT_QUEUE_PATH
+    dst = Path(sys.argv[2]) if len(sys.argv) >= 3 else src
     days = int(sys.argv[3]) if len(sys.argv) >= 4 else 10
-
-    result = save_filtered_urls(src, dst, max_age_days=days)
-    print(f"Güncel broşür sayısı: {len(result)}")
-    for item in result[:15]:
-        print(item)
+    run(queue_path=src, output_path=dst, max_age_days=days)
