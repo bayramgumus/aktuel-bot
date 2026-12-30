@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import sys
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -13,11 +14,10 @@ CURRENT_JOB_FILE = "current_job.json"
 OUTPUT_DIR = "output_media"
 CUSTOM_LOGO_PATH = "logo.png"
 
-POST_SIZE = (1080, 1350)    # 4:5 Dikey Post
-STORY_SIZE = (1080, 1920)   # 9:16 Hikaye
-MAX_STORY_PAGES = 5         # Hikayeye basılacak azami sayfa sayısı
-
-BG_COLOR = (255, 255, 255)    # Beyaz zemin
+POST_SIZE = (1080, 1350)
+STORY_SIZE = (1080, 1920)
+MAX_STORY_PAGES = 5
+BG_COLOR = (255, 255, 255)
 
 HEADERS = {
     "User-Agent": (
@@ -34,6 +34,20 @@ KNOWN_MARKETS = [
     "tarım kredi", "hakmar", "macrocenter", "metro", "gratis", "watsons",
     "rossmann", "koctas", "koçtaş", "ikea", "teknosa", "mediamarkt", "vatan",
 ]
+
+BAD_TOKENS = ("sprite", "icon", "logo", "avatar", "banner-ad", "favicon")
+
+
+def normalize_tr(text):
+    t = str(text or "").lower().replace("i̇", "i").replace("İ", "i")
+    return (
+        t.replace("ş", "s")
+        .replace("ı", "i")
+        .replace("ç", "c")
+        .replace("ğ", "g")
+        .replace("ü", "u")
+        .replace("ö", "o")
+    )
 
 
 def fix_mojibake(text):
@@ -76,39 +90,35 @@ def clean_title(raw_title):
 def extract_market_key(page_url, title=""):
     path = urlparse(page_url or "").path.lower()
     slug = path.rstrip("/").split("/")[-1]
-    haystack = f"{slug} {fix_mojibake(title).lower()}"
+    haystack = normalize_tr(f"{slug} {fix_mojibake(title)}")
     for m in KNOWN_MARKETS:
-        norm_m = m.replace("ş", "s").replace("ı", "i").replace("ç", "c")
-        norm_h = haystack.replace("ş", "s").replace("ı", "i").replace("ç", "c")
-        if re.search(rf"(^|[^a-z0-9]){re.escape(norm_m)}([^a-z0-9]|$)", norm_h):
+        norm_m = normalize_tr(m)
+        if re.search(rf"(^|[^a-z0-9]){re.escape(norm_m)}([^a-z0-9]|$)", haystack):
             return norm_m
     return ""
 
 
 def is_same_brochure_url(img_url, page_url, market_key):
     low = img_url.lower()
-    if any(bad in low for bad in ("sprite", "icon", "logo", "avatar", "banner-ad")):
+    if any(bad in low for bad in BAD_TOKENS):
         return False
-
-    if "/_bro/" in low:
-        return True
 
     page_path = urlparse(page_url or "").path.strip("/")
     slug = page_path.split("/")[-1].lower() if page_path else ""
     slug_tokens = [t for t in re.split(r"[-_/]+", slug) if len(t) >= 4 and not t.isdigit()]
 
     if market_key:
-        norm_low = low.replace("ş", "s").replace("ı", "i").replace("ç", "c")
+        norm_low = normalize_tr(low)
         for m in KNOWN_MARKETS:
-            norm_m = m.replace("ş", "s").replace("ı", "i").replace("ç", "c")
+            norm_m = normalize_tr(m)
             if norm_m != market_key and re.search(rf"(^|[^a-z0-9]){re.escape(norm_m)}([^a-z0-9]|$)", norm_low):
                 if not any(norm_m in tok for tok in slug_tokens):
                     return False
-    return True
+
+    return "/_bro/" in low or low.endswith((".jpg", ".jpeg", ".png", ".webp"))
 
 
 def extract_page_images_and_title(page_url):
-    """current_job.json'da images yoksa broşür sayfasından başlık ve görselleri çeker."""
     try:
         resp = requests.get(page_url, headers=HEADERS, timeout=25)
         resp.raise_for_status()
@@ -119,28 +129,20 @@ def extract_page_images_and_title(page_url):
         return "", []
 
     soup = BeautifulSoup(resp.text, "html.parser")
-    page_title = ""
-    if soup.title and soup.title.string:
-        page_title = soup.title.string.strip()
-
+    page_title = soup.title.string.strip() if (soup.title and soup.title.string) else ""
     og_title = soup.find("meta", property="og:title")
     if og_title and og_title.get("content"):
         page_title = og_title["content"].strip()
 
     market_key = extract_market_key(page_url, page_title)
-
-    urls = []
-    seen = set()
+    urls, seen = [], set()
 
     def add_url(raw):
         if not raw:
             return
-        u = urljoin(page_url, str(raw).strip()).split("?", 1)[0]
-        if u in seen:
-            return
-        if not ("/_bro/" in u or u.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))):
-            return
-        if not is_same_brochure_url(u, page_url, market_key):
+        u = urljoin(page_url, str(raw).replace("\\/", "/").strip()).split("?", 1)[0]
+        u = re.sub(r"[\"'\s<>\\]+$", "", u)
+        if not u or u in seen or not is_same_brochure_url(u, page_url, market_key):
             return
         seen.add(u)
         urls.append(u)
@@ -149,11 +151,7 @@ def extract_page_images_and_title(page_url):
     if og_img and og_img.get("content"):
         add_url(og_img["content"])
 
-    # Önce ana broşür/galeri alanına odaklan; yoksa tüm img'lere düş
-    main_container = (
-        soup.select_one("[class*='bro'], [class*='gallery'], [class*='slider'], main")
-        or soup
-    )
+    main_container = soup.select_one("[class*='bro'], [class*='gallery'], [class*='slider'], main") or soup
     for img in main_container.find_all("img"):
         for attr in ("data-src", "data-lazy", "data-original", "src"):
             val = img.get(attr)
@@ -161,7 +159,8 @@ def extract_page_images_and_title(page_url):
                 add_url(val)
 
     if not urls:
-        for match in re.findall(r"https?://[^\"'\s<>]+/_bro/[^\"'\s<>]+", resp.text):
+        unescaped = resp.text.replace("\\/", "/")
+        for match in re.findall(r"https?://[^\"'\s<>]+/_bro/[^\"'\s<>]+", unescaped):
             add_url(match)
 
     return page_title, urls
@@ -191,9 +190,10 @@ def fit_brochure_to_canvas(brochure_img, canvas_w, canvas_h, margin=0):
     avail_w = max(1, canvas_w - margin * 2)
     avail_h = max(1, canvas_h - margin * 2)
     ratio = min(avail_w / brochure_img.width, avail_h / brochure_img.height)
-    new_w = max(1, int(brochure_img.width * ratio))
-    new_h = max(1, int(brochure_img.height * ratio))
-    return brochure_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    return brochure_img.resize(
+        (max(1, int(brochure_img.width * ratio)), max(1, int(brochure_img.height * ratio))),
+        Image.Resampling.LANCZOS,
+    )
 
 
 def draw_corner_brand_badge(canvas, is_story=False):
@@ -202,8 +202,7 @@ def draw_corner_brand_badge(canvas, is_story=False):
     if os.path.exists(CUSTOM_LOGO_PATH):
         try:
             logo = Image.open(CUSTOM_LOGO_PATH).convert("RGBA")
-            max_logo_w = 165 if is_story else 145
-            max_logo_h = 90 if is_story else 80
+            max_logo_w, max_logo_h = (165, 90) if is_story else (145, 80)
             ratio = min(max_logo_w / logo.width, max_logo_h / logo.height)
             logo = logo.resize(
                 (max(1, int(logo.width * ratio)), max(1, int(logo.height * ratio))),
@@ -211,11 +210,8 @@ def draw_corner_brand_badge(canvas, is_story=False):
             )
             pad_x = 12
             pad_y = 20 if is_story else 12
-            pos_x = max(0, w - logo.width - pad_x)
-            pos_y = max(0, h - logo.height - pad_y)
-
             overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-            overlay.paste(logo, (pos_x, pos_y), logo)
+            overlay.paste(logo, (max(0, w - logo.width - pad_x), max(0, h - logo.height - pad_y)), logo)
             merged = Image.alpha_composite(canvas.convert("RGBA"), overlay)
             canvas.paste(merged.convert("RGB"), (0, 0))
             return
@@ -224,37 +220,19 @@ def draw_corner_brand_badge(canvas, is_story=False):
 
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
-
-    font_size = 22 if is_story else 20
-    font = get_font(font_size, bold=True)
+    font = get_font(22 if is_story else 20, bold=True)
     label = "Aktüel Kelebek"
-
     bbox = odraw.textbbox((0, 0), label, font=font)
-    text_w = bbox[2] - bbox[0]
-    text_h = bbox[3] - bbox[1]
-
-    px = 16
-    py = 9
-    box_w = text_w + px * 2
-    box_h = text_h + py * 2
-
+    px, py = 16, 9
+    box_w = (bbox[2] - bbox[0]) + px * 2
+    box_h = (bbox[3] - bbox[1]) + py * 2
     margin_right = 12
     margin_bottom = 20 if is_story else 12
+    x1, y1 = w - margin_right - box_w, h - margin_bottom - box_h
+    x2, y2 = w - margin_right, h - margin_bottom
 
-    x1 = w - margin_right - box_w
-    y1 = h - margin_bottom - box_h
-    x2 = w - margin_right
-    y2 = h - margin_bottom
-
-    odraw.rounded_rectangle(
-        [x1, y1, x2, y2],
-        radius=14,
-        fill=(15, 23, 42, 215),
-        outline=(255, 255, 255, 70),
-        width=1,
-    )
+    odraw.rounded_rectangle([x1, y1, x2, y2], radius=14, fill=(15, 23, 42, 215), outline=(255, 255, 255, 70), width=1)
     odraw.text((x1 + px, y1 + py - 2), label, font=font, fill=(255, 255, 255, 245))
-
     merged = Image.alpha_composite(canvas.convert("RGBA"), overlay)
     canvas.paste(merged.convert("RGB"), (0, 0))
 
@@ -263,9 +241,7 @@ def compose_clean_canvas(brochure_img, size, is_story=False):
     w, h = size
     canvas = Image.new("RGB", (w, h), BG_COLOR)
     fitted = fit_brochure_to_canvas(brochure_img, w, h, margin=0)
-    paste_x = (w - fitted.width) // 2
-    paste_y = (h - fitted.height) // 2
-    canvas.paste(fitted, (paste_x, paste_y))
+    canvas.paste(fitted, ((w - fitted.width) // 2, (h - fitted.height) // 2))
     draw_corner_brand_badge(canvas, is_story=is_story)
     return canvas
 
@@ -298,24 +274,19 @@ def run_design_factory():
     title = clean_title(raw_title)
     market_key = extract_market_key(page_url, title)
 
-    filtered_images = []
-    seen_urls = set()
+    filtered_images, seen_urls = [], set()
     for u in raw_images:
         clean_u = str(u or "").strip()
-        if not clean_u or clean_u in seen_urls:
-            continue
-        if not is_same_brochure_url(clean_u, page_url, market_key):
+        if not clean_u or clean_u in seen_urls or not is_same_brochure_url(clean_u, page_url, market_key):
             continue
         seen_urls.add(clean_u)
         filtered_images.append(clean_u)
 
-    downloaded = []
-    seen_hashes = set()
-    for img_url in filtered_images[:18]:
+    downloaded, seen_hashes = [], set()
+    for img_url in filtered_images[:30]:
         try:
             img = download_image(img_url, page_url)
-            thumb = img.resize((128, 128)).tobytes()
-            digest = hashlib.sha256(thumb).hexdigest()
+            digest = hashlib.sha256(img.resize((128, 128)).tobytes()).hexdigest()
             if digest in seen_hashes:
                 continue
             seen_hashes.add(digest)
@@ -326,24 +297,26 @@ def run_design_factory():
             print(f"[UYARI] Görsel indirilemedi ({img_url}): {e}")
 
     if not downloaded:
+        manifest = {"status": "empty", "title": title, "duration": duration, "url": page_url, "posts": [], "stories": [], "story": ""}
+        with open(os.path.join(OUTPUT_DIR, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
         print("[TASARIM] İndirilebilir geçerli görsel bulunamadı; üretim atlandı.")
-        return
+        sys.exit(1)
 
     post_paths = []
     for idx, img in enumerate(downloaded, start=1):
-        post_img = compose_clean_canvas(img, POST_SIZE, is_story=False)
         out_path = os.path.join(OUTPUT_DIR, f"post_{idx}.jpg")
-        post_img.save(out_path, "JPEG", quality=95, subsampling=0, optimize=True)
+        compose_clean_canvas(img, POST_SIZE, is_story=False).save(out_path, "JPEG", quality=95, subsampling=0, optimize=True)
         post_paths.append(out_path)
 
     story_paths = []
     for idx, img in enumerate(downloaded[:MAX_STORY_PAGES], start=1):
-        story_img = compose_clean_canvas(img, STORY_SIZE, is_story=True)
         story_path = os.path.join(OUTPUT_DIR, f"story_{idx}.jpg")
-        story_img.save(story_path, "JPEG", quality=95, subsampling=0, optimize=True)
+        compose_clean_canvas(img, STORY_SIZE, is_story=True).save(story_path, "JPEG", quality=95, subsampling=0, optimize=True)
         story_paths.append(story_path)
 
     manifest = {
+        "status": "ready",
         "title": title,
         "duration": duration,
         "url": page_url,
