@@ -40,13 +40,14 @@ jobs:
             git commit -m "chore: broşür ve medya dosyaları hazırlandı"
             git pull --rebase origin HEAD
             git push
+            sleep 8
           fi
 
       - name: Yayın Motoru (Instagram Post + Hikaye)
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
-          IG_GRAPH_HOST: ${{ vars.IG_GRAPH_HOST || 'auto' }}
+          IG_GRAPH_HOST: ${{ vars.IG_GRAPH_HOST }}
         run: |
           HOST_VAL="${IG_GRAPH_HOST:-auto}"
           echo "IG_USER_ID_LEN=${#IG_USER_ID} | IG_TOKEN_LEN=${#IG_ACCESS_TOKEN} | HOST=${HOST_VAL}"
