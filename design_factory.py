@@ -5,6 +5,7 @@ import re
 from urllib.parse import urljoin
 
 import requests
+from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw, ImageFont
 
 CURRENT_JOB_FILE = "current_job.json"
@@ -21,8 +22,9 @@ HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
+        "Chrome/131.0.0.0 Safari/537.36"
     ),
+    "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
     "Referer": "https://www.akakce.com/",
 }
 
@@ -46,6 +48,51 @@ def clean_title(raw_title):
     text = re.sub(r"\s+", " ", raw_title or "").strip()
     text = re.sub(r"\s*Broşürleri?$", "", text, flags=re.IGNORECASE).strip()
     return text[:70] if text else "Güncel Aktüel Broşür"
+
+
+def extract_page_images_and_title(page_url):
+    """current_job.json'da images yoksa broşür sayfasından başlık ve görselleri çeker."""
+    try:
+        resp = requests.get(page_url, headers=HEADERS, timeout=25)
+        resp.raise_for_status()
+    except Exception as e:
+        print(f"[UYARI] Broşür sayfası açılamadı ({page_url}): {e}")
+        return "", []
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    page_title = ""
+    if soup.title and soup.title.string:
+        page_title = soup.title.string.strip()
+
+    og_title = soup.find("meta", property="og:title")
+    if og_title and og_title.get("content"):
+        page_title = og_title["content"].strip()
+
+    urls = []
+    seen = set()
+
+    def add_url(raw):
+        if not raw:
+            return
+        u = urljoin(page_url, str(raw).strip()).split("?", 1)[0]
+        if u not in seen and ("/_bro/" in u or u.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))):
+            seen.add(u)
+            urls.append(u)
+
+    og_img = soup.find("meta", property="og:image")
+    if og_img and og_img.get("content"):
+        add_url(og_img["content"])
+
+    for img in soup.find_all("img"):
+        for attr in ("data-src", "data-lazy", "data-original", "src"):
+            val = img.get(attr)
+            if val and not val.startswith("data:"):
+                add_url(val)
+
+    for match in re.findall(r"https?://[^\"'\s<>]+/_bro/[^\"'\s<>]+", resp.text):
+        add_url(match)
+
+    return page_title, urls
 
 
 def _fetch_single_image(full_url):
@@ -165,21 +212,33 @@ def run_design_factory():
         if os.path.isfile(fpath):
             os.remove(fpath)
 
-    title = clean_title(job.get("title", ""))
+    page_url = (job.get("url") or "https://www.akakce.com/brosurler/").strip()
+    raw_title = job.get("title", "")
     duration = (job.get("duration") or "").strip()
-    raw_images = job.get("images") or []
-    page_url = job.get("url") or "https://www.akakce.com/brosurler/"
+    raw_images = list(job.get("images") or [])
+
+    if not raw_images and "/brosurler/" in page_url:
+        scraped_title, scraped_images = extract_page_images_and_title(page_url)
+        if not raw_title:
+            raw_title = scraped_title or job.get("slug", "")
+        raw_images = scraped_images
+
+    title = clean_title(raw_title)
 
     prioritized_images = sorted(
         raw_images,
-        key=lambda u: (0 if "/_bro/" in str(u) else 1),
+        key=lambda u: (
+            0 if "/_bro/u/" in str(u) else (1 if "/_bro/" in str(u) else 2)
+        ),
     )
 
     downloaded = []
-    for img_url in prioritized_images[:10]:
+    for img_url in prioritized_images[:15]:
         try:
             img = download_image(img_url, page_url)
             downloaded.append(img)
+            if len(downloaded) >= 10:
+                break
         except Exception as e:
             print(f"[UYARI] Görsel indirilemedi ({img_url}): {e}")
 
