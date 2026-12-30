@@ -35,7 +35,7 @@ KNOWN_MARKETS = [
     "rossmann", "koctas", "koçtaş", "ikea", "teknosa", "mediamarkt", "vatan",
 ]
 
-BAD_TOKENS = ("sprite", "icon", "logo", "avatar", "banner-ad", "favicon")
+BAD_TOKENS = ("sprite", "icon", "logo", "avatar", "banner-ad", "favicon", "/m/w")
 
 
 def normalize_tr(text):
@@ -103,6 +103,9 @@ def is_same_brochure_url(img_url, page_url, market_key):
     if any(bad in low for bad in BAD_TOKENS):
         return False
 
+    if "/_bro/" in low:
+        return True
+
     page_path = urlparse(page_url or "").path.strip("/")
     slug = page_path.split("/")[-1].lower() if page_path else ""
     slug_tokens = [t for t in re.split(r"[-_/]+", slug) if len(t) >= 4 and not t.isdigit()]
@@ -115,7 +118,7 @@ def is_same_brochure_url(img_url, page_url, market_key):
                 if not any(norm_m in tok for tok in slug_tokens):
                     return False
 
-    return "/_bro/" in low or low.endswith((".jpg", ".jpeg", ".png", ".webp"))
+    return low.endswith((".jpg", ".jpeg", ".png", ".webp"))
 
 
 def extract_page_images_and_title(page_url):
@@ -135,22 +138,30 @@ def extract_page_images_and_title(page_url):
         page_title = og_title["content"].strip()
 
     market_key = extract_market_key(page_url, page_title)
-    urls, seen = [], set()
+    bro_urls, other_urls, seen = [], [], set()
 
     def add_url(raw):
         if not raw:
             return
-        u = urljoin(page_url, str(raw).replace("\\/", "/").strip()).split("?", 1)[0]
-        u = re.sub(r"[\"'\s<>\\]+$", "", u)
+        cleaned = str(raw).replace("\\/", "/").strip()
+        if cleaned.startswith("//"):
+            cleaned = "https:" + cleaned
+        u = urljoin(page_url, cleaned).split("?", 1)[0]
+        u = re.sub(r"[\"'\s<>\\,;]+$", "", u)
         if not u or u in seen or not is_same_brochure_url(u, page_url, market_key):
             return
         seen.add(u)
-        urls.append(u)
+        if "/_bro/" in u.lower():
+            bro_urls.append(u)
+        else:
+            other_urls.append(u)
 
-    og_img = soup.find("meta", property="og:image")
-    if og_img and og_img.get("content"):
-        add_url(og_img["content"])
+    # 1) HTML/JSON içindeki tüm /_bro/ görsellerini her zaman tara
+    unescaped = resp.text.replace("\\/", "/")
+    for match in re.findall(r"(?:https?:)?//[^\"'\s<>\\]+/_bro/[^\"'\s<>\\]+|/_bro/[^\"'\s<>\\]+", unescaped):
+        add_url(match)
 
+    # 2) Galeri ve img etiketlerini de tara
     main_container = soup.select_one("[class*='bro'], [class*='gallery'], [class*='slider'], main") or soup
     for img in main_container.find_all("img"):
         for attr in ("data-src", "data-lazy", "data-original", "src"):
@@ -158,11 +169,13 @@ def extract_page_images_and_title(page_url):
             if val and not val.startswith("data:"):
                 add_url(val)
 
-    if not urls:
-        unescaped = resp.text.replace("\\/", "/")
-        for match in re.findall(r"https?://[^\"'\s<>]+/_bro/[^\"'\s<>]+", unescaped):
-            add_url(match)
+    # 3) Yedek olarak og:image ekle
+    og_img = soup.find("meta", property="og:image")
+    if og_img and og_img.get("content"):
+        add_url(og_img["content"])
 
+    urls = bro_urls if bro_urls else other_urls
+    print(f"[TASARIM] Sayfadan bulundu -> _bro: {len(bro_urls)} | diğer: {len(other_urls)}")
     return page_title, urls
 
 
