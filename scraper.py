@@ -16,6 +16,7 @@ DEFAULT_QUEUE_PATH = Path("queue.json")
 DEFAULT_SEEN_PATH = Path("seen_brochures.json")
 DEFAULT_HISTORY_PATH = Path("posted_history.json")
 DEFAULT_JOB_PATH = Path("current_job.json")
+MAX_JOB_AGE_HOURS = 12
 
 HEADERS = {
     "User-Agent": (
@@ -26,24 +27,15 @@ HEADERS = {
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
-BROCHURE_RE = re.compile(r"/brosurler/([a-z0-9-]+)-(\d+)/?$")
+BROCHURE_RE = re.compile(r"/brosurler/([a-z0-9-]+)-(\d+)/?$", re.IGNORECASE)
 DATE_RE = re.compile(
-    r"-(\d{1,2})-(ocak|subat|mart|nisan|mayis|haziran|temmuz|agustos|eylul|ekim|kasim|aralik)-(\d{4})-"
+    r"-(\d{1,2})-(ocak|subat|mart|nisan|mayis|haziran|temmuz|agustos|eylul|ekim|kasim|aralik)-(\d{4})(?:-|$)"
 )
+RAW_URL_RE = re.compile(r"(?:https?://www\.akakce\.com)?/brosurler/[a-z0-9%-]+-\d+/?", re.IGNORECASE)
 
 MONTHS = {
-    "ocak": 1,
-    "subat": 2,
-    "mart": 3,
-    "nisan": 4,
-    "mayis": 5,
-    "haziran": 6,
-    "temmuz": 7,
-    "agustos": 8,
-    "eylul": 9,
-    "ekim": 10,
-    "kasim": 11,
-    "aralik": 12,
+    "ocak": 1, "subat": 2, "mart": 3, "nisan": 4, "mayis": 5, "haziran": 6,
+    "temmuz": 7, "agustos": 8, "eylul": 9, "ekim": 10, "kasim": 11, "aralik": 12,
 }
 
 
@@ -52,23 +44,15 @@ def normalize_url(url: str) -> str:
 
 
 def extract_brochure_date(url: str) -> datetime | None:
-    """URL'deki broşür ID'sini ve tarih bilgisini doğrular."""
     clean_url = url.strip().split("?", 1)[0]
     match = BROCHURE_RE.search(clean_url)
     if not match:
         return None
-
-    slug = match.group(1)
-    date_match = DATE_RE.search(slug)
+    date_match = DATE_RE.search(match.group(1).lower())
     if not date_match:
         return None
-
-    day = int(date_match.group(1))
-    month = MONTHS[date_match.group(2)]
-    year = int(date_match.group(3))
-
     try:
-        return datetime(year, month, day)
+        return datetime(int(date_match.group(3)), MONTHS[date_match.group(2)], int(date_match.group(1)))
     except ValueError:
         return None
 
@@ -76,10 +60,9 @@ def extract_brochure_date(url: str) -> datetime | None:
 def filter_recent_urls(
     urls: Iterable[str],
     max_age_days: int = 10,
-    allow_future_days: int = 3,
+    allow_future_days: int = 7,
     reference_time: datetime | None = None,
 ) -> list[str]:
-    """Tarihsiz ana sayfa linklerini ve eski broşürleri eleyip güncel olanları sıralar."""
     now = reference_time or datetime.now()
     cutoff = now - timedelta(days=max_age_days)
     upper_bound = now + timedelta(days=allow_future_days)
@@ -90,11 +73,9 @@ def filter_recent_urls(
         if not url:
             continue
         brochure_date = extract_brochure_date(url)
-        if brochure_date is None:
+        if brochure_date is None or not (cutoff <= brochure_date <= upper_bound):
             continue
-        if cutoff <= brochure_date <= upper_bound:
-            key = normalize_url(url)
-            latest_by_url[key] = (url, brochure_date)
+        latest_by_url[normalize_url(url)] = (url, brochure_date)
 
     ordered = sorted(latest_by_url.values(), key=lambda item: item[1], reverse=True)
     return [url for url, _ in ordered]
@@ -107,54 +88,33 @@ def load_url_list(path: Path) -> list[str]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return []
-    if isinstance(data, dict):
-        items = data.get("urls", [])
-    elif isinstance(data, list):
-        items = data
-    else:
-        return []
+    items = data.get("urls", []) if isinstance(data, dict) else data if isinstance(data, list) else []
     return [str(u).strip() for u in items if str(u).strip()]
 
 
-def load_seen_urls(
-    path: Path = DEFAULT_SEEN_PATH,
-    history_path: Path = DEFAULT_HISTORY_PATH,
-) -> set[str]:
+def load_seen_urls(path: Path = DEFAULT_SEEN_PATH, history_path: Path = DEFAULT_HISTORY_PATH) -> set[str]:
     seen: set[str] = set()
-
     if path.exists():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                items = data.get("urls", data.get("seen", []))
-            elif isinstance(data, list):
-                items = data
-            else:
-                items = []
-            for u in items:
-                norm = normalize_url(str(u))
-                if norm:
-                    seen.add(norm)
+            items = data.get("urls", data.get("seen", [])) if isinstance(data, dict) else data if isinstance(data, list) else []
+            seen.update(norm for u in items if (norm := normalize_url(str(u))))
         except Exception:
             pass
-
     if history_path.exists():
         try:
             history_data = json.loads(history_path.read_text(encoding="utf-8"))
             if isinstance(history_data, list):
-                for item in history_data:
-                    if isinstance(item, dict) and item.get("url"):
-                        norm = normalize_url(str(item["url"]))
-                        if norm:
-                            seen.add(norm)
+                seen.update(
+                    norm for item in history_data
+                    if isinstance(item, dict) and item.get("url") and (norm := normalize_url(str(item["url"])))
+                )
         except Exception:
             pass
-
     return seen
 
 
 def fetch_akakce_urls(timeout: int = 25) -> list[str]:
-    """Akakçe broşürler sayfasından canlı URL listesi çeker."""
     try:
         resp = requests.get(AKAKCE_URL, headers=HEADERS, timeout=timeout)
         resp.raise_for_status()
@@ -165,13 +125,13 @@ def fetch_akakce_urls(timeout: int = 25) -> list[str]:
         return []
 
     soup = BeautifulSoup(resp.text, "html.parser")
+    candidates = [a["href"].strip() for a in soup.find_all("a", href=True) if "/brosurler/" in a["href"]]
+    candidates.extend(RAW_URL_RE.findall(resp.text.replace("\\/", "/")))
+
     urls: list[str] = []
     seen_norm: set[str] = set()
-    for a in soup.find_all("a", href=True):
-        href = a["href"].strip()
-        if "/brosurler/" not in href:
-            continue
-        full_url = urljoin(AKAKCE_URL, href).split("?", 1)[0].rstrip("/")
+    for raw in candidates:
+        full_url = urljoin(AKAKCE_URL, raw).split("?", 1)[0].rstrip("/")
         norm = normalize_url(full_url)
         if norm not in seen_norm:
             seen_norm.add(norm)
@@ -179,7 +139,7 @@ def fetch_akakce_urls(timeout: int = 25) -> list[str]:
     return urls
 
 
-def should_keep_existing_job(job_path: Path, seen_urls: set[str]) -> bool:
+def should_keep_existing_job(job_path: Path, seen_urls: set[str], fresh_norm_set: set[str]) -> bool:
     if not job_path.exists():
         return False
     try:
@@ -188,20 +148,27 @@ def should_keep_existing_job(job_path: Path, seen_urls: set[str]) -> bool:
         return False
     if not isinstance(data, dict):
         return False
+
     existing_url = normalize_url(str(data.get("url") or ""))
-    if not existing_url:
+    if not existing_url or existing_url in seen_urls or existing_url not in fresh_norm_set:
         return False
-    return existing_url not in seen_urls
+
+    selected_at = data.get("selected_at")
+    if selected_at:
+        try:
+            age = datetime.now() - datetime.fromisoformat(str(selected_at))
+            if age > timedelta(hours=MAX_JOB_AGE_HOURS):
+                return False
+        except Exception:
+            pass
+    return True
 
 
-def write_current_job(
-    urls: list[str],
-    seen_urls: set[str],
-    job_path: Path = DEFAULT_JOB_PATH,
-) -> None:
+def write_current_job(urls: list[str], seen_urls: set[str], job_path: Path = DEFAULT_JOB_PATH) -> None:
     if not urls:
         return
-    if should_keep_existing_job(job_path, seen_urls):
+    fresh_norm_set = {normalize_url(u) for u in urls}
+    if should_keep_existing_job(job_path, seen_urls, fresh_norm_set):
         print("[AVCI] Mevcut current_job.json henüz paylaşılmamış, korundu.")
         return
 
@@ -218,10 +185,7 @@ def write_current_job(
         "date": dt.strftime("%Y-%m-%d") if dt else None,
         "selected_at": datetime.now().isoformat(timespec="seconds"),
     }
-    job_path.write_text(
-        json.dumps(job_payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    job_path.write_text(json.dumps(job_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def run(
@@ -244,10 +208,7 @@ def run(
         "source": "live" if live_urls else "queue_fallback",
         "urls": fresh_urls,
     }
-    output_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     write_current_job(fresh_urls, seen_urls=seen_urls, job_path=job_path)
 
     print(
