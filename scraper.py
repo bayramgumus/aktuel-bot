@@ -24,7 +24,9 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/131.0.0.0 Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://www.akakce.com/",
 }
 
 BROCHURE_RE = re.compile(r"/brosurler/([a-z0-9-]+)-(\d+)/?$", re.IGNORECASE)
@@ -59,26 +61,46 @@ def extract_brochure_date(url: str) -> datetime | None:
 
 def filter_recent_urls(
     urls: Iterable[str],
-    max_age_days: int = 10,
-    allow_future_days: int = 7,
+    max_age_days: int = 21,
+    allow_future_days: int = 21,
+    allow_undated: bool = True,
     reference_time: datetime | None = None,
-) -> list[str]:
+) -> tuple[list[str], dict[str, int]]:
     now = reference_time or datetime.now()
     cutoff = now - timedelta(days=max_age_days)
     upper_bound = now + timedelta(days=allow_future_days)
 
-    latest_by_url: dict[str, tuple[str, datetime]] = {}
+    dated_by_url: dict[str, tuple[str, datetime]] = {}
+    undated_by_url: dict[str, str] = {}
+    stats = {"total": 0, "kept_dated": 0, "kept_undated": 0, "dropped_date": 0, "dropped_undated": 0}
+
     for raw_url in urls:
         url = raw_url.strip().split("?", 1)[0].rstrip("/")
         if not url:
             continue
+        stats["total"] += 1
+        norm = normalize_url(url)
         brochure_date = extract_brochure_date(url)
-        if brochure_date is None or not (cutoff <= brochure_date <= upper_bound):
-            continue
-        latest_by_url[normalize_url(url)] = (url, brochure_date)
 
-    ordered = sorted(latest_by_url.values(), key=lambda item: item[1], reverse=True)
-    return [url for url, _ in ordered]
+        if brochure_date is None:
+            if allow_undated:
+                undated_by_url.setdefault(norm, url)
+            else:
+                stats["dropped_undated"] += 1
+            continue
+
+        if not (cutoff <= brochure_date <= upper_bound):
+            stats["dropped_date"] += 1
+            continue
+
+        dated_by_url[norm] = (url, brochure_date)
+
+    ordered_dated = [url for url, _ in sorted(dated_by_url.values(), key=lambda item: item[1], reverse=True)]
+    ordered_undated = [url for norm, url in undated_by_url.items() if norm not in dated_by_url]
+
+    stats["kept_dated"] = len(ordered_dated)
+    stats["kept_undated"] = len(ordered_undated)
+    return ordered_dated + ordered_undated, stats
 
 
 def load_url_list(path: Path) -> list[str]:
@@ -139,7 +161,12 @@ def fetch_akakce_urls(timeout: int = 25) -> list[str]:
     return urls
 
 
-def should_keep_existing_job(job_path: Path, seen_urls: set[str], fresh_norm_set: set[str]) -> bool:
+def should_keep_existing_job(
+    job_path: Path,
+    seen_urls: set[str],
+    fresh_norm_set: set[str],
+    require_in_fresh: bool = False,
+) -> bool:
     if not job_path.exists():
         return False
     try:
@@ -150,7 +177,9 @@ def should_keep_existing_job(job_path: Path, seen_urls: set[str], fresh_norm_set
         return False
 
     existing_url = normalize_url(str(data.get("url") or ""))
-    if not existing_url or existing_url in seen_urls or existing_url not in fresh_norm_set:
+    if not existing_url or existing_url in seen_urls:
+        return False
+    if require_in_fresh and existing_url not in fresh_norm_set:
         return False
 
     selected_at = data.get("selected_at")
@@ -168,7 +197,7 @@ def write_current_job(urls: list[str], seen_urls: set[str], job_path: Path = DEF
     if not urls:
         return
     fresh_norm_set = {normalize_url(u) for u in urls}
-    if should_keep_existing_job(job_path, seen_urls, fresh_norm_set):
+    if should_keep_existing_job(job_path, seen_urls, fresh_norm_set, require_in_fresh=False):
         print("[AVCI] Mevcut current_job.json henüz paylaşılmamış, korundu.")
         return
 
@@ -191,7 +220,9 @@ def write_current_job(urls: list[str], seen_urls: set[str], job_path: Path = DEF
 def run(
     queue_path: Path = DEFAULT_QUEUE_PATH,
     output_path: Path = DEFAULT_QUEUE_PATH,
-    max_age_days: int = 10,
+    max_age_days: int = 21,
+    allow_future_days: int = 21,
+    allow_undated: bool = True,
     seen_path: Path = DEFAULT_SEEN_PATH,
     history_path: Path = DEFAULT_HISTORY_PATH,
     job_path: Path = DEFAULT_JOB_PATH,
@@ -199,21 +230,28 @@ def run(
     live_urls = fetch_akakce_urls()
     source_urls = live_urls if live_urls else load_url_list(queue_path)
 
-    recent_urls = filter_recent_urls(source_urls, max_age_days=max_age_days)
+    recent_urls, date_stats = filter_recent_urls(
+        source_urls,
+        max_age_days=max_age_days,
+        allow_future_days=allow_future_days,
+        allow_undated=allow_undated,
+    )
     seen_urls = load_seen_urls(seen_path, history_path=history_path)
     fresh_urls = [u for u in recent_urls if normalize_url(u) not in seen_urls]
 
     payload = {
         "updated_at": datetime.now().isoformat(timespec="seconds"),
         "source": "live" if live_urls else "queue_fallback",
+        "stats": date_stats,
         "urls": fresh_urls,
     }
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     write_current_job(fresh_urls, seen_urls=seen_urls, job_path=job_path)
 
     print(
-        f"[AVCI] Canlı: {len(live_urls)} | Güncel: {len(recent_urls)} | "
-        f"Yeni kuyruk (Güncel broşür sayısı): {len(fresh_urls)}"
+        f"[AVCI] Canlı: {len(live_urls)} | Güncel: {len(recent_urls)} "
+        f"(tarihli:{date_stats['kept_dated']}, tarihsiz:{date_stats['kept_undated']}, "
+        f"elenen:{date_stats['dropped_date']}) | Yeni kuyruk: {len(fresh_urls)}"
     )
     for item in fresh_urls[:15]:
         print(item)
@@ -223,5 +261,5 @@ def run(
 if __name__ == "__main__":
     src = Path(sys.argv[1]) if len(sys.argv) >= 2 else DEFAULT_QUEUE_PATH
     dst = Path(sys.argv[2]) if len(sys.argv) >= 3 else src
-    days = int(sys.argv[3]) if len(sys.argv) >= 4 else 10
-    run(queue_path=src, output_path=dst, max_age_days=days)
+    days = int(sys.argv[3]) if len(sys.argv) >= 4 else 21
+    run(queue_path=src, output_path=dst, max_age_days=days, allow_future_days=days)
