@@ -109,11 +109,16 @@ def get_env_config():
     if not raw_base_url and repo:
         raw_base_url = f"https://raw.githubusercontent.com/{repo}/refs/heads/{branch}"
 
+    allow_incomplete = (os.getenv("ALLOW_INCOMPLETE_PUBLISH") or "0").strip().lower() in (
+        "1", "true", "yes"
+    )
+
     return {
         "ig_user_id": ig_user_id,
         "ig_access_token": ig_access_token,
         "preferred_host": preferred_host,
         "media_base_url": raw_base_url,
+        "allow_incomplete": allow_incomplete,
     }
 
 
@@ -272,9 +277,28 @@ def publish_single_photo(base_url, ig_user_id, access_token, image_url, caption)
 def publish_carousel(base_url, ig_user_id, access_token, image_urls, caption):
     child_ids = []
     for img_url in image_urls[:10]:
-        child = api_post(base_url, f"{ig_user_id}/media", {"image_url": img_url, "is_carousel_item": "true", "access_token": access_token})
-        wait_until_container_ready(base_url, child["id"], access_token)
-        child_ids.append(child["id"])
+        try:
+            child = api_post(
+                base_url,
+                f"{ig_user_id}/media",
+                {"image_url": img_url, "is_carousel_item": "true", "access_token": access_token},
+            )
+            wait_until_container_ready(base_url, child["id"], access_token)
+            child_ids.append(child["id"])
+        except Exception as exc:
+            print(f"[YAYINCI] Carousel sayfa atlandı ({img_url}): {exc}")
+
+    if not child_ids:
+        raise RuntimeError("Carousel için hazır sayfa konteyneri oluşmadı.")
+    if len(child_ids) == 1:
+        published = api_post(
+            base_url,
+            f"{ig_user_id}/media",
+            {"image_url": image_urls[0], "caption": caption, "access_token": access_token},
+        )
+        wait_until_container_ready(base_url, published["id"], access_token)
+        res = api_post(base_url, f"{ig_user_id}/media_publish", {"creation_id": published["id"], "access_token": access_token})
+        return res.get("id")
 
     carousel = api_post(
         base_url,
@@ -384,6 +408,12 @@ def run_publisher():
         print("[YAYINCI] manifest boş veya geçersiz; atlandı.")
         return
 
+    cfg = get_env_config()
+    status = str(manifest.get("status") or "").lower()
+    if status != "ready" and not cfg["allow_incomplete"]:
+        print(f"[YAYINCI] manifest durumu '{status}' (ready değil); eksik broşür yayını durduruldu.")
+        return
+
     post_files = [p for p in (manifest.get("posts") or []) if os.path.exists(p)]
     story_files = get_story_files(manifest)
     if not post_files and not story_files:
@@ -398,7 +428,6 @@ def run_publisher():
         advance_queue_after_success()
         return
 
-    cfg = get_env_config()
     if not cfg["ig_user_id"] or not cfg["ig_access_token"]:
         raise RuntimeError("IG_USER_ID veya IG_ACCESS_TOKEN eksik.")
     if not cfg["media_base_url"]:
