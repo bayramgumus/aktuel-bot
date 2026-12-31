@@ -113,16 +113,16 @@ def clean_image_url(raw, page_url):
     return m.group(1) if m else u
 
 
-def is_same_brochure_url(img_url, page_url, market_key, brochure_id="", strict_id=True):
+def is_same_brochure_url(img_url, page_url, market_key, brochure_id=""):
     low = img_url.lower()
     if any(bad in low for bad in BAD_TOKENS):
         return False
     if "&quot;" in low or '"' in low or "{" in low or "}" in low:
         return False
 
-    if strict_id and brochure_id and "/_bro/" in low:
+    if brochure_id and "/_bro/" in low:
         id_tokens = re.findall(r"/(\d{4,6})/", low)
-        if id_tokens and brochure_id not in id_tokens:
+        if not id_tokens or brochure_id not in id_tokens:
             return False
 
     page_path = urlparse(page_url or "").path.strip("/")
@@ -137,7 +137,7 @@ def is_same_brochure_url(img_url, page_url, market_key, brochure_id="", strict_i
                 if not any(norm_m in tok for tok in slug_tokens):
                     return False
 
-    return "/_bro/" in low or low.endswith((".jpg", ".jpeg", ".png", ".webp"))
+    return "/_bro/" in low
 
 
 def extract_page_images_and_title(page_url):
@@ -177,31 +177,16 @@ def extract_page_images_and_title(page_url):
                     seen_raw.add(u)
                     raw_candidates.append(u)
 
-    strict_bro, fallback_bro, other_urls = [], [], []
-    for u in raw_candidates:
-        if is_same_brochure_url(u, page_url, market_key, brochure_id, strict_id=True):
-            if "/_bro/" in u.lower():
-                strict_bro.append(u)
-            else:
-                other_urls.append(u)
-        elif "/_bro/" in u.lower() and is_same_brochure_url(u, page_url, market_key, brochure_id, strict_id=False):
-            fallback_bro.append(u)
-
-    if strict_bro:
-        urls = strict_bro
-        mode = "strict_id"
-    elif fallback_bro:
-        urls = fallback_bro
-        mode = "market_fallback"
-    else:
-        urls = other_urls
-        mode = "other_fallback"
+    strict_bro = [
+        u for u in raw_candidates
+        if is_same_brochure_url(u, page_url, market_key, brochure_id)
+    ]
 
     print(
-        f"[TASARIM] Adaylar -> strict_id: {len(strict_bro)} | fallback_bro: {len(fallback_bro)} | "
-        f"diğer: {len(other_urls)} | mod: {mode} | id: {brochure_id or '-'}"
+        f"[TASARIM] Adaylar -> strict_id: {len(strict_bro)} | "
+        f"mod: strict_only | id: {brochure_id or '-'}"
     )
-    return page_title, urls
+    return page_title, strict_bro
 
 
 def dhash(img, hash_size=8):
@@ -337,7 +322,7 @@ def run_design_factory():
         clean_u = clean_image_url(u, page_url)
         if not clean_u or clean_u in seen_urls:
             continue
-        if not is_same_brochure_url(clean_u, page_url, market_key, brochure_id, strict_id=False):
+        if not is_same_brochure_url(clean_u, page_url, market_key, brochure_id):
             continue
         seen_urls.add(clean_u)
         filtered_images.append(clean_u)
