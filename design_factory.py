@@ -1,4 +1,5 @@
 import hashlib
+import html
 import io
 import json
 import os
@@ -36,6 +37,7 @@ KNOWN_MARKETS = [
 ]
 
 BAD_TOKENS = ("sprite", "icon", "logo", "avatar", "banner-ad", "favicon", "/m/w")
+IMG_EXT_RE = re.compile(r"^(https?://.+?\.(?:jpe?g|png|webp))", re.IGNORECASE)
 
 
 def normalize_tr(text):
@@ -99,9 +101,22 @@ def extract_market_key(page_url, title=""):
     return ""
 
 
+def clean_image_url(raw, page_url):
+    if not raw:
+        return ""
+    s = html.unescape(str(raw)).replace("\\/", "/").strip()
+    if s.startswith("//"):
+        s = "https:" + s
+    u = urljoin(page_url, s).split("?", 1)[0]
+    m = IMG_EXT_RE.match(u)
+    return m.group(1) if m else u
+
+
 def is_same_brochure_url(img_url, page_url, market_key, brochure_id=""):
     low = img_url.lower()
     if any(bad in low for bad in BAD_TOKENS):
+        return False
+    if "&quot;" in low or '"' in low or "{" in low or "}" in low:
         return False
 
     if brochure_id and "/_bro/" in low:
@@ -145,13 +160,7 @@ def extract_page_images_and_title(page_url):
     bro_urls, other_urls, seen = [], [], set()
 
     def add_url(raw):
-        if not raw:
-            return
-        cleaned = str(raw).replace("\\/", "/").strip()
-        if cleaned.startswith("//"):
-            cleaned = "https:" + cleaned
-        u = urljoin(page_url, cleaned).split("?", 1)[0]
-        u = re.sub(r"[\"'\s<>\\,;]+$", "", u)
+        u = clean_image_url(raw, page_url)
         if not u or u in seen or not is_same_brochure_url(u, page_url, market_key, brochure_id):
             return
         seen.add(u)
@@ -160,8 +169,8 @@ def extract_page_images_and_title(page_url):
         else:
             other_urls.append(u)
 
-    unescaped = resp.text.replace("\\/", "/")
-    for match in re.findall(r"(?:https?:)?//[^\"'\s<>\\]+/_bro/[^\"'\s<>\\]+|/_bro/[^\"'\s<>\\]+", unescaped):
+    unescaped = html.unescape(resp.text).replace("\\/", "/")
+    for match in re.findall(r"https?://[a-z0-9.-]+/_bro/[a-z0-9/_-]+\.(?:jpe?g|png|webp)", unescaped, re.IGNORECASE):
         add_url(match)
 
     main_container = soup.select_one("[class*='bro'], [class*='gallery'], [class*='slider'], main") or soup
@@ -205,7 +214,7 @@ def _fetch_single_image(full_url):
 
 
 def download_image(url, base_url="https://www.akakce.com/brosurler/"):
-    full_url = urljoin(base_url, url)
+    full_url = clean_image_url(url, base_url)
     if "/_bro/y/" in full_url:
         hq_url = full_url.replace("/_bro/y/", "/_bro/u/")
         try:
@@ -306,7 +315,7 @@ def run_design_factory():
 
     filtered_images, seen_urls = [], set()
     for u in raw_images:
-        clean_u = str(u or "").strip()
+        clean_u = clean_image_url(u, page_url)
         if not clean_u or clean_u in seen_urls or not is_same_brochure_url(clean_u, page_url, market_key, brochure_id):
             continue
         seen_urls.add(clean_u)
