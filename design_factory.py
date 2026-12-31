@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime
 from urllib.parse import urljoin
 
 import requests
@@ -13,6 +14,7 @@ from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw, ImageFont
 
 CURRENT_JOB_FILE = "current_job.json"
+QUEUE_FILE = "queue.json"
 OUTPUT_DIR = "output_media"
 CUSTOM_LOGO_PATH = "logo.png"
 
@@ -21,8 +23,8 @@ STORY_SIZE = (1080, 1920)
 MAX_STORY_PAGES = 5
 BG_COLOR = (255, 255, 255)
 
-MIN_BROCHURE_SIDE = 400
-MAX_CANDIDATES_TO_TRY = 150
+MIN_BROCHURE_SIDE = 230
+MAX_CANDIDATES_TO_TRY = 250
 MAX_PAGES_TO_DOWNLOAD = 10
 MIN_PAGES_FOR_PUBLISH = 4
 
@@ -47,6 +49,61 @@ BAD_TOKENS = (
     "/firma/",
 )
 IMG_EXT_RE = re.compile(r"^(https?://.+?\.(?:jpe?g|png|webp))", re.IGNORECASE)
+
+
+def write_json_atomic(path: str, payload: object) -> None:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp_path, path)
+
+
+def read_json_safe(path: str, default: object) -> object:
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as exc:
+        print(f"[TASARIM] JSON okunamadı ({path}): {exc}")
+        return default
+
+
+def advance_queue_on_empty_job(failed_url: str) -> None:
+    """Boş/düşük çözünürlüklü broşürde takılı kalmamak için kuyruğu ilerletir."""
+    queue = read_json_safe(QUEUE_FILE, None)
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    norm_failed = (failed_url or "").strip().rstrip("/").lower()
+
+    if isinstance(queue, dict) and isinstance(queue.get("urls"), list):
+        urls = [u for u in queue["urls"] if str(u).strip().rstrip("/").lower() != norm_failed]
+        if urls:
+            next_url = urls.pop(0)
+            queue["urls"] = urls
+            write_json_atomic(QUEUE_FILE, queue)
+            write_json_atomic(CURRENT_JOB_FILE, {"url": next_url, "selected_at": now_iso})
+            print(f"[TASARIM] Kuyruk ilerletildi -> yeni iş: {next_url}")
+            return
+    elif isinstance(queue, list) and queue:
+        filtered = []
+        for item in queue:
+            u = item.get("url", "") if isinstance(item, dict) else str(item)
+            if u.strip().rstrip("/").lower() != norm_failed:
+                filtered.append(item)
+        if filtered:
+            next_job = filtered.pop(0)
+            write_json_atomic(QUEUE_FILE, filtered)
+            if isinstance(next_job, dict):
+                next_job.setdefault("selected_at", now_iso)
+                write_json_atomic(CURRENT_JOB_FILE, next_job)
+                print(f"[TASARIM] Kuyruk ilerletildi -> yeni iş: {next_job.get('url', '')}")
+            else:
+                write_json_atomic(CURRENT_JOB_FILE, {"url": str(next_job), "selected_at": now_iso})
+                print(f"[TASARIM] Kuyruk ilerletildi -> yeni iş: {next_job}")
+            return
+
+    print("[TASARIM] Kuyrukta ilerletilecek başka broşür bulunamadı.")
 
 
 def fix_mojibake(text: str) -> str:
@@ -270,26 +327,26 @@ def run_design_factory() -> None:
         if os.path.isfile(fpath):
             os.remove(fpath)
 
+    manifest_path = os.path.join(OUTPUT_DIR, "manifest.json")
+
     if not os.path.exists(CURRENT_JOB_FILE):
         print("[TASARIM] current_job.json bulunamadı; manifest empty yazıldı.")
-        with open(os.path.join(OUTPUT_DIR, "manifest.json"), "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "status": "empty",
-                    "title": "",
-                    "url": "",
-                    "posts": [],
-                    "stories": [],
-                    "story": "",
-                },
-                f,
-                ensure_ascii=False,
-                indent=2,
-            )
+        write_json_atomic(
+            manifest_path,
+            {
+                "status": "empty",
+                "title": "",
+                "url": "",
+                "posts": [],
+                "stories": [],
+                "story": "",
+            },
+        )
         sys.exit(0)
 
-    with open(CURRENT_JOB_FILE, "r", encoding="utf-8") as f:
-        job = json.load(f)
+    job = read_json_safe(CURRENT_JOB_FILE, {})
+    if not isinstance(job, dict):
+        job = {}
 
     page_url = (job.get("url") or "").strip()
     title, candidates = extract_page_images_and_title(page_url) if page_url else ("", [])
@@ -323,16 +380,18 @@ def run_design_factory() -> None:
     )
 
     if not downloaded:
-        manifest = {
-            "status": "empty",
-            "title": title or job.get("slug", ""),
-            "url": page_url,
-            "posts": [],
-            "stories": [],
-            "story": "",
-        }
-        with open(os.path.join(OUTPUT_DIR, "manifest.json"), "w", encoding="utf-8") as f:
-            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        write_json_atomic(
+            manifest_path,
+            {
+                "status": "empty",
+                "title": title or job.get("slug", ""),
+                "url": page_url,
+                "posts": [],
+                "stories": [],
+                "story": "",
+            },
+        )
+        advance_queue_on_empty_job(page_url)
         sys.exit(0)
 
     post_paths = []
@@ -352,16 +411,20 @@ def run_design_factory() -> None:
         story_paths.append(story_path)
 
     status = "ready" if len(downloaded) >= MIN_PAGES_FOR_PUBLISH else "incomplete"
-    manifest = {
-        "status": status,
-        "title": title or job.get("slug", ""),
-        "url": page_url,
-        "posts": post_paths,
-        "stories": story_paths,
-        "story": story_paths[0] if story_paths else "",
-    }
-    with open(os.path.join(OUTPUT_DIR, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    write_json_atomic(
+        manifest_path,
+        {
+            "status": status,
+            "title": title or job.get("slug", ""),
+            "url": page_url,
+            "posts": post_paths,
+            "stories": story_paths,
+            "story": story_paths[0] if story_paths else "",
+        },
+    )
+
+    if status == "incomplete":
+        advance_queue_on_empty_job(page_url)
 
     print(
         f"[TASARIM] Durum: {status} | "
