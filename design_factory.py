@@ -113,14 +113,14 @@ def clean_image_url(raw, page_url):
     return m.group(1) if m else u
 
 
-def is_same_brochure_url(img_url, page_url, market_key, brochure_id=""):
+def is_same_brochure_url(img_url, page_url, market_key, brochure_id="", strict_id=True):
     low = img_url.lower()
     if any(bad in low for bad in BAD_TOKENS):
         return False
     if "&quot;" in low or '"' in low or "{" in low or "}" in low:
         return False
 
-    if brochure_id and "/_bro/" in low:
+    if strict_id and brochure_id and "/_bro/" in low:
         id_tokens = re.findall(r"/(\d{4,6})/", low)
         if id_tokens and brochure_id not in id_tokens:
             return False
@@ -158,35 +158,49 @@ def extract_page_images_and_title(page_url):
 
     market_key = extract_market_key(page_url, page_title)
     brochure_id = extract_brochure_id(page_url)
-    bro_urls, other_urls, seen = [], [], set()
 
-    def add_url(raw):
-        u = clean_image_url(raw, page_url)
-        if not u or u in seen:
-            return
-        if not is_same_brochure_url(u, page_url, market_key, brochure_id):
-            if brochure_id and "/_bro/" in u.lower():
-                print(f"[FİLTRE] Farklı broşür/ID atlandı: {u}")
-            return
-        seen.add(u)
-        if "/_bro/" in u.lower():
-            bro_urls.append(u)
-        else:
-            other_urls.append(u)
-
+    raw_candidates, seen_raw = [], set()
     unescaped = html.unescape(resp.text).replace("\\/", "/")
     for match in re.findall(r"https?://[a-z0-9.-]+/_bro/[a-z0-9/_-]+\.(?:jpe?g|png|webp)", unescaped, re.IGNORECASE):
-        add_url(match)
+        u = clean_image_url(match, page_url)
+        if u and u not in seen_raw:
+            seen_raw.add(u)
+            raw_candidates.append(u)
 
     main_container = soup.select_one("[class*='bro'], [class*='gallery'], [class*='slider'], main") or soup
     for img in main_container.find_all("img"):
         for attr in ("data-src", "data-lazy", "data-original", "src"):
             val = img.get(attr)
             if val and not val.startswith("data:"):
-                add_url(val)
+                u = clean_image_url(val, page_url)
+                if u and u not in seen_raw:
+                    seen_raw.add(u)
+                    raw_candidates.append(u)
 
-    urls = bro_urls if bro_urls else other_urls
-    print(f"[TASARIM] Sayfadan bulundu -> _bro: {len(bro_urls)} | diğer: {len(other_urls)} | id: {brochure_id or '-'}")
+    strict_bro, fallback_bro, other_urls = [], [], []
+    for u in raw_candidates:
+        if is_same_brochure_url(u, page_url, market_key, brochure_id, strict_id=True):
+            if "/_bro/" in u.lower():
+                strict_bro.append(u)
+            else:
+                other_urls.append(u)
+        elif "/_bro/" in u.lower() and is_same_brochure_url(u, page_url, market_key, brochure_id, strict_id=False):
+            fallback_bro.append(u)
+
+    if strict_bro:
+        urls = strict_bro
+        mode = "strict_id"
+    elif fallback_bro:
+        urls = fallback_bro
+        mode = "market_fallback"
+    else:
+        urls = other_urls
+        mode = "other_fallback"
+
+    print(
+        f"[TASARIM] Adaylar -> strict_id: {len(strict_bro)} | fallback_bro: {len(fallback_bro)} | "
+        f"diğer: {len(other_urls)} | mod: {mode} | id: {brochure_id or '-'}"
+    )
     return page_title, urls
 
 
@@ -321,7 +335,9 @@ def run_design_factory():
     filtered_images, seen_urls = [], set()
     for u in raw_images:
         clean_u = clean_image_url(u, page_url)
-        if not clean_u or clean_u in seen_urls or not is_same_brochure_url(clean_u, page_url, market_key, brochure_id):
+        if not clean_u or clean_u in seen_urls:
+            continue
+        if not is_same_brochure_url(clean_u, page_url, market_key, brochure_id, strict_id=False):
             continue
         seen_urls.add(clean_u)
         filtered_images.append(clean_u)
@@ -331,7 +347,6 @@ def run_design_factory():
         try:
             img = download_image(img_url, page_url)
             if is_duplicate_dhash(img, seen_hashes):
-                print(f"[FİLTRE] Tekrar sayfa atlandı: {img_url}")
                 continue
             downloaded.append(img)
             if len(downloaded) >= 10:
