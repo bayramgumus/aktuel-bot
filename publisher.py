@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime
 from urllib.parse import quote
 
 import requests
@@ -20,8 +21,8 @@ STORY_PUBLISH_DELAY_SEC = 8
 
 BASE_DISCOVERY_TAGS = [
     "#aktüelürünler", "#aktüelkatalog", "#aktüel", "#indirimliürünler",
-    "#haftanınhırsatları", "#indirim", "#kampanya", "#alışverişrehberi",
-    "#fırsatürünleri", "#evihityaçları",
+    "#haftanınfırsatları", "#indirim", "#kampanya", "#alışverişrehberi",
+    "#fırsatürünleri", "#evihtiyaçları",
 ]
 
 ROTATING_GROWTH_TAGS = [
@@ -59,10 +60,29 @@ CATEGORY_KEYWORDS = {
 }
 
 
+def read_json_safe(path, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as exc:
+        print(f"[YAYINCI] JSON okunamadı ({path}): {exc}")
+        return default
+
+
+def write_json_atomic(path, payload):
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp_path, path)
+
+
 def fix_mojibake(text: str) -> str:
     if not text:
         return ""
-    cleaned = text.strip()
+    cleaned = str(text).strip()
     if any(ch in cleaned for ch in ("Ã", "Ä", "Å", "Â")):
         try:
             candidate = cleaned.encode("latin-1").decode("utf-8")
@@ -225,9 +245,9 @@ def api_get(base_url, endpoint, params):
     return data
 
 
-def wait_until_container_ready(base_url, creation_id, access_token, max_attempts=15, delay=5):
+def wait_until_container_ready(base_url, creation_id, access_token, max_attempts=24, delay=5):
     saw_status = False
-    for _ in range(max_attempts):
+    for attempt in range(1, max_attempts + 1):
         status = api_get(base_url, creation_id, {"fields": "status_code,status", "access_token": access_token})
         code = (status.get("status_code") or "").upper()
         if code in ("FINISHED", "PUBLISHED"):
@@ -236,7 +256,8 @@ def wait_until_container_ready(base_url, creation_id, access_token, max_attempts
             raise RuntimeError(f"Medya konteyneri hataya düştü ({creation_id}): {status}")
         if code:
             saw_status = True
-        time.sleep(delay)
+        if attempt < max_attempts:
+            time.sleep(delay)
     if not saw_status:
         time.sleep(delay)
 
@@ -279,6 +300,7 @@ def publish_story(base_url, ig_user_id, access_token, story_url):
             last_err = exc
             msg = str(exc)
             if "2207006" in msg or "Medya bulunamadı" in msg or "does not exist" in msg:
+                print(f"[YAYINCI] Hikaye henüz hazır değil (deneme {attempt}/3), bekleniyor...")
                 time.sleep(6 * attempt)
                 continue
             raise
@@ -292,13 +314,8 @@ def make_job_fingerprint(job, manifest=None):
 
 
 def load_posted_history():
-    if not os.path.exists(HISTORY_FILE):
-        return []
-    try:
-        data = json.load(open(HISTORY_FILE, "r", encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+    data = read_json_safe(HISTORY_FILE, [])
+    return data if isinstance(data, list) else []
 
 
 def record_job_as_posted(job, manifest=None):
@@ -316,8 +333,7 @@ def record_job_as_posted(job, manifest=None):
         "url": src.get("url", ""),
         "posted_at": int(time.time()),
     })
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history[-500:], f, ensure_ascii=False, indent=2)
+    write_json_atomic(HISTORY_FILE, history[-500:])
 
 
 def advance_queue_after_success():
@@ -329,16 +345,20 @@ def advance_queue_after_success():
             if os.path.isfile(fpath):
                 os.remove(fpath)
 
-    if os.path.exists(QUEUE_FILE):
-        queue = json.load(open(QUEUE_FILE, "r", encoding="utf-8"))
-        if isinstance(queue, dict) and isinstance(queue.get("urls"), list) and queue["urls"]:
-            next_url = queue["urls"].pop(0)
-            json.dump({"url": next_url}, open(CURRENT_JOB_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-            json.dump(queue, open(QUEUE_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-        elif isinstance(queue, list) and queue:
-            next_job = queue.pop(0)
-            json.dump(next_job, open(CURRENT_JOB_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-            json.dump(queue, open(QUEUE_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    queue = read_json_safe(QUEUE_FILE, None)
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    if isinstance(queue, dict) and isinstance(queue.get("urls"), list) and queue["urls"]:
+        next_url = queue["urls"].pop(0)
+        write_json_atomic(CURRENT_JOB_FILE, {"url": next_url, "selected_at": now_iso})
+        write_json_atomic(QUEUE_FILE, queue)
+    elif isinstance(queue, list) and queue:
+        next_job = queue.pop(0)
+        if isinstance(next_job, dict):
+            next_job.setdefault("selected_at", now_iso)
+            write_json_atomic(CURRENT_JOB_FILE, next_job)
+        else:
+            write_json_atomic(CURRENT_JOB_FILE, {"url": str(next_job), "selected_at": now_iso})
+        write_json_atomic(QUEUE_FILE, queue)
 
 
 def get_story_files(manifest):
@@ -350,13 +370,8 @@ def get_story_files(manifest):
 
 
 def load_current_job():
-    if not os.path.exists(CURRENT_JOB_FILE):
-        return {}
-    try:
-        data = json.load(open(CURRENT_JOB_FILE, "r", encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    data = read_json_safe(CURRENT_JOB_FILE, {})
+    return data if isinstance(data, dict) else {}
 
 
 def run_publisher():
@@ -364,7 +379,11 @@ def run_publisher():
         print("[YAYINCI] manifest.json yok; atlandı.")
         return
 
-    manifest = json.load(open(MANIFEST_FILE, "r", encoding="utf-8"))
+    manifest = read_json_safe(MANIFEST_FILE, {})
+    if not isinstance(manifest, dict) or manifest.get("status") == "empty":
+        print("[YAYINCI] manifest boş veya geçersiz; atlandı.")
+        return
+
     post_files = [p for p in (manifest.get("posts") or []) if os.path.exists(p)]
     story_files = get_story_files(manifest)
     if not post_files and not story_files:
@@ -394,27 +413,29 @@ def run_publisher():
     post_urls = [to_public_media_url(p, cfg["media_base_url"]) for p in post_files]
     story_urls = [to_public_media_url(s, cfg["media_base_url"]) for s in story_files]
 
-    published_any = False
+    post_published = False
     if post_urls:
         if len(post_urls) == 1:
             publish_single_photo(base_url, active_ig_user_id, cfg["ig_access_token"], post_urls[0], caption)
         else:
             publish_carousel(base_url, active_ig_user_id, cfg["ig_access_token"], post_urls, caption)
-        published_any = True
+        post_published = True
 
+    story_published = False
     for idx, s_url in enumerate(story_urls, start=1):
         if idx > 1 or post_urls:
             time.sleep(STORY_PUBLISH_DELAY_SEC)
         try:
             publish_story(base_url, active_ig_user_id, cfg["ig_access_token"], s_url)
-            published_any = True
+            story_published = True
         except RuntimeError as exc:
             msg = str(exc)
             if "2207006" in msg or "Medya bulunamadı" in msg or "does not exist" in msg:
+                print(f"[YAYINCI] Hikaye atlandı ({s_url}): {msg}")
                 continue
             raise
 
-    if published_any:
+    if post_published or story_published:
         record_job_as_posted(job, manifest)
         advance_queue_after_success()
 
