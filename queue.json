@@ -1,10 +1,18 @@
 {
-  "updated_at": "2026-12-31T07:15:16",
+  "updated_at": "2026-12-31T09:28:01",
   "source": "live",
+  "stats": {
+    "total": 177,
+    "kept_dated": 33,
+    "kept_undated": 116,
+    "dropped_date": 28,
+    "dropped_undated": 0
+  },
   "urls": [
     "https://www.akakce.com/brosurler/bim-1-ocak-2027-aktuel-katalogu-indirim-brosuru-68132",
-    "https://www.akakce.com/brosurler/a101-31-aralik-2026-aktuel-katalogu-aldin-aldin-68180",
+    "https://www.akakce.com/brosurler/a101-31-aralik-2026-aktuel-katalogu-aldin-aldin-ekstra-brosuru-68427",
     "https://www.akakce.com/brosurler/hakmarexpress-31-aralik-2026-aktuel-katalogu-indirim-brosuru-67937",
+    "https://www.akakce.com/brosurler/a101-31-aralik-2026-aktuel-katalogu-aldin-aldin-68180",
     "https://www.akakce.com/brosurler/carrefoursa-30-aralik-2026-aktuel-katalogu-at-sepete-68367",
     "https://www.akakce.com/brosurler/sok-30-aralik-2026-aktuel-katalogu-haftanin-firsatlari-68229",
     "https://www.akakce.com/brosurler/metro-tr-30-aralik-2026-aktuel-katalogu-taze-urunler-68362",
@@ -27,6 +35,10 @@
     "https://www.akakce.com/brosurler/bim-25-aralik-2026-aktuel-katalogu-indirimli-urunler-68087",
     "https://www.akakce.com/brosurler/watsons-22-aralik-2026-aktuel-katalogu-instagram-postu-68018",
     "https://www.akakce.com/brosurler/migros-22-aralik-2026-aktuel-katalogu-migroskop-brosuru-67875",
-    "https://www.akakce.com/brosurler/bim-22-aralik-2026-aktuel-katalogu-instagram-postu-67930"
+    "https://www.akakce.com/brosurler/bim-22-aralik-2026-aktuel-katalogu-instagram-postu-67930",
+    "https://www.akakce.com/brosurler/grossatoptanmarket",
+    "https://www.akakce.com/brosurler/banioyapimarket",
+    "https://www.akakce.com/brosurler/avansas",
+    "https://www.akakce.com/brosurler"
   ]
 }
