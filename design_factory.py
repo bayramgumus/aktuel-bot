@@ -1,4 +1,3 @@
-import hashlib
 import html
 import io
 import json
@@ -27,6 +26,7 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/131.0.0.0 Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
     "Referer": "https://www.akakce.com/",
 }
@@ -39,6 +39,10 @@ KNOWN_MARKETS = [
 
 BAD_TOKENS = ("sprite", "icon", "logo", "avatar", "banner-ad", "favicon", "/m/w")
 IMG_EXT_RE = re.compile(r"^(https?://.+?\.(?:jpe?g|png|webp))", re.IGNORECASE)
+BROCHURE_URL_RE = re.compile(
+    r"https?://(?:[a-z0-9.-]*akakce[a-z0-9.-]*/(?:_bro|brochure)/[a-z0-9/_-]+\.(?:jpe?g|png|webp))",
+    re.IGNORECASE,
+)
 
 
 def normalize_tr(text):
@@ -113,17 +117,30 @@ def clean_image_url(raw, page_url):
     return m.group(1) if m else u
 
 
-def is_same_brochure_url(img_url, page_url, market_key, brochure_id=""):
+def _url_matches_brochure_id(low_url, brochure_id):
+    if not brochure_id:
+        return True
+    patterns = [
+        rf"/{re.escape(brochure_id)}/",
+        rf"/{re.escape(brochure_id)}[_-]",
+        rf"[_-]{re.escape(brochure_id)}[_.-]",
+    ]
+    return any(re.search(pat, low_url) for pat in patterns)
+
+
+def is_same_brochure_url(img_url, page_url, market_key, brochure_id="", allow_loose=False):
     low = img_url.lower()
     if any(bad in low for bad in BAD_TOKENS):
         return False
     if "&quot;" in low or '"' in low or "{" in low or "}" in low:
         return False
 
-    if brochure_id and "/_bro/" in low:
-        id_tokens = re.findall(r"/(\d{4,6})/", low)
-        if not id_tokens or brochure_id not in id_tokens:
-            return False
+    is_brochure_path = ("/_bro/" in low) or ("/brochure/" in low)
+    if not is_brochure_path and not allow_loose:
+        return False
+
+    if brochure_id and is_brochure_path and not _url_matches_brochure_id(low, brochure_id):
+        return False
 
     page_path = urlparse(page_url or "").path.strip("/")
     slug = page_path.split("/")[-1].lower() if page_path else ""
@@ -137,7 +154,19 @@ def is_same_brochure_url(img_url, page_url, market_key, brochure_id=""):
                 if not any(norm_m in tok for tok in slug_tokens):
                     return False
 
-    return "/_bro/" in low
+    return True
+
+
+def _extract_json_brochure_images(unescaped_html, brochure_id):
+    found = []
+    # Astro / JSON icindeki brochureId ile eslesen veya ardışık sayfa görsellerini yakala
+    for m in re.finditer(r"https?://[^\"'\s<>\\]+\.(?:jpe?g|png|webp)", unescaped_html, re.IGNORECASE):
+        url = m.group(0)
+        low = url.lower()
+        if "/_bro/" in low or "/brochure/" in low:
+            if not brochure_id or _url_matches_brochure_id(low, brochure_id):
+                found.append(url)
+    return found
 
 
 def extract_page_images_and_title(page_url):
@@ -161,7 +190,14 @@ def extract_page_images_and_title(page_url):
 
     raw_candidates, seen_raw = [], set()
     unescaped = html.unescape(resp.text).replace("\\/", "/")
-    for match in re.findall(r"https?://[a-z0-9.-]+/_bro/[a-z0-9/_-]+\.(?:jpe?g|png|webp)", unescaped, re.IGNORECASE):
+
+    for match in BROCHURE_URL_RE.findall(unescaped):
+        u = clean_image_url(match, page_url)
+        if u and u not in seen_raw:
+            seen_raw.add(u)
+            raw_candidates.append(u)
+
+    for match in _extract_json_brochure_images(unescaped, brochure_id):
         u = clean_image_url(match, page_url)
         if u and u not in seen_raw:
             seen_raw.add(u)
@@ -179,12 +215,21 @@ def extract_page_images_and_title(page_url):
 
     strict_bro = [
         u for u in raw_candidates
-        if is_same_brochure_url(u, page_url, market_key, brochure_id)
+        if is_same_brochure_url(u, page_url, market_key, brochure_id, allow_loose=False)
     ]
 
+    if not strict_bro:
+        strict_bro = [
+            u for u in raw_candidates
+            if is_same_brochure_url(u, page_url, market_key, "", allow_loose=True)
+        ]
+        mode = "loose_fallback"
+    else:
+        mode = "strict_id"
+
     print(
-        f"[TASARIM] Adaylar -> strict_id: {len(strict_bro)} | "
-        f"mod: strict_only | id: {brochure_id or '-'}"
+        f"[TASARIM] Adaylar -> raw: {len(raw_candidates)} | selected: {len(strict_bro)} | "
+        f"mod: {mode} | id: {brochure_id or '-'}"
     )
     return page_title, strict_bro
 
@@ -209,8 +254,18 @@ def is_duplicate_dhash(img, seen_hashes, max_dist=3):
 
 
 def _fetch_single_image(full_url):
-    resp = requests.get(full_url, headers=HEADERS, timeout=20)
-    resp.raise_for_status()
+    req_headers = dict(HEADERS)
+    if "akakce.com" in full_url:
+        req_headers["Referer"] = "https://www.akakce.com/aktuel/"
+    resp = requests.get(full_url, headers=req_headers, timeout=20)
+    ctype = resp.headers.get("Content-Type", "")
+    if resp.status_code != 200:
+        raise RuntimeError(f"HTTP {resp.status_code} ({ctype}) len={len(resp.content)}")
+    if not resp.content:
+        raise RuntimeError(f"Boş yanıt ({ctype})")
+    if "text/html" in ctype.lower():
+        raise RuntimeError(f"HTML döndü, görsel değil ({ctype})")
+
     img = Image.open(io.BytesIO(resp.content)).convert("RGB")
     if img.width < MIN_BROCHURE_SIDE or img.height < MIN_BROCHURE_SIDE:
         raise ValueError(f"Görsel düşük çözünürlüklü ({img.width}x{img.height}), atlandı.")
@@ -322,7 +377,7 @@ def run_design_factory():
         clean_u = clean_image_url(u, page_url)
         if not clean_u or clean_u in seen_urls:
             continue
-        if not is_same_brochure_url(clean_u, page_url, market_key, brochure_id):
+        if not is_same_brochure_url(clean_u, page_url, market_key, brochure_id, allow_loose=bool(raw_images)):
             continue
         seen_urls.add(clean_u)
         filtered_images.append(clean_u)
