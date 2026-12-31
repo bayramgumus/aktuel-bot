@@ -199,7 +199,7 @@ def dhash(img, hash_size=8):
     return int("".join(str(b) for b in bits), 2)
 
 
-def is_duplicate_dhash(img, seen_hashes, max_dist=6):
+def is_duplicate_dhash(img, seen_hashes, max_dist=3):
     h = dhash(img)
     for prev in seen_hashes:
         if (h ^ prev).bit_count() <= max_dist:
@@ -328,16 +328,21 @@ def run_design_factory():
         filtered_images.append(clean_u)
 
     downloaded, seen_hashes = [], []
-    for img_url in filtered_images[:30]:
+    skipped = 0
+    for img_url in filtered_images[:40]:
         try:
             img = download_image(img_url, page_url)
             if is_duplicate_dhash(img, seen_hashes):
+                skipped += 1
                 continue
             downloaded.append(img)
             if len(downloaded) >= 10:
                 break
         except Exception as e:
+            skipped += 1
             print(f"[UYARI] Görsel indirilemedi ({img_url}): {e}")
+
+    print(f"[TASARIM] İndirilen: {len(downloaded)} | Atlanan: {skipped}")
 
     if not downloaded:
         manifest = {"status": "empty", "title": title, "duration": duration, "url": page_url, "posts": [], "stories": [], "story": ""}
