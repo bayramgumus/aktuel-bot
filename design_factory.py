@@ -19,6 +19,7 @@ POST_SIZE = (1080, 1350)
 STORY_SIZE = (1080, 1920)
 MAX_STORY_PAGES = 5
 BG_COLOR = (255, 255, 255)
+MIN_BROCHURE_SIDE = 400
 
 HEADERS = {
     "User-Agent": (
@@ -161,7 +162,11 @@ def extract_page_images_and_title(page_url):
 
     def add_url(raw):
         u = clean_image_url(raw, page_url)
-        if not u or u in seen or not is_same_brochure_url(u, page_url, market_key, brochure_id):
+        if not u or u in seen:
+            return
+        if not is_same_brochure_url(u, page_url, market_key, brochure_id):
+            if brochure_id and "/_bro/" in u.lower():
+                print(f"[FİLTRE] Farklı broşür/ID atlandı: {u}")
             return
         seen.add(u)
         if "/_bro/" in u.lower():
@@ -208,7 +213,7 @@ def _fetch_single_image(full_url):
     resp = requests.get(full_url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
     img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-    if img.width < 600 or img.height < 600:
+    if img.width < MIN_BROCHURE_SIDE or img.height < MIN_BROCHURE_SIDE:
         raise ValueError(f"Görsel düşük çözünürlüklü ({img.width}x{img.height}), atlandı.")
     return img
 
@@ -256,116 +261,4 @@ def draw_corner_brand_badge(canvas, is_story=False):
         except Exception as e:
             print(f"[UYARI] Özel logo yüklenemedi, metin rozet kullanılacak: {e}")
 
-    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    odraw = ImageDraw.Draw(overlay)
-    font = get_font(22 if is_story else 20, bold=True)
-    label = "Aktüel Kelebek"
-    bbox = odraw.textbbox((0, 0), label, font=font)
-    px, py = 16, 9
-    box_w = (bbox[2] - bbox[0]) + px * 2
-    box_h = (bbox[3] - bbox[1]) + py * 2
-    margin_right = 12
-    margin_bottom = 20 if is_story else 12
-    x1, y1 = w - margin_right - box_w, h - margin_bottom - box_h
-    x2, y2 = w - margin_right, h - margin_bottom
-
-    odraw.rounded_rectangle([x1, y1, x2, y2], radius=14, fill=(15, 23, 42, 215), outline=(255, 255, 255, 70), width=1)
-    odraw.text((x1 + px, y1 + py - 2), label, font=font, fill=(255, 255, 255, 245))
-    merged = Image.alpha_composite(canvas.convert("RGBA"), overlay)
-    canvas.paste(merged.convert("RGB"), (0, 0))
-
-
-def compose_clean_canvas(brochure_img, size, is_story=False):
-    w, h = size
-    canvas = Image.new("RGB", (w, h), BG_COLOR)
-    fitted = fit_brochure_to_canvas(brochure_img, w, h, margin=0)
-    canvas.paste(fitted, ((w - fitted.width) // 2, (h - fitted.height) // 2))
-    draw_corner_brand_badge(canvas, is_story=is_story)
-    return canvas
-
-
-def run_design_factory():
-    if not os.path.exists(CURRENT_JOB_FILE):
-        print("[TASARIM] İşlenecek 'current_job.json' bulunamadı.")
-        return
-
-    with open(CURRENT_JOB_FILE, "r", encoding="utf-8") as f:
-        job = json.load(f)
-
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    for fname in os.listdir(OUTPUT_DIR):
-        fpath = os.path.join(OUTPUT_DIR, fname)
-        if os.path.isfile(fpath):
-            os.remove(fpath)
-
-    page_url = (job.get("url") or "https://www.akakce.com/brosurler/").strip()
-    raw_title = job.get("title", "")
-    duration = fix_mojibake(job.get("duration") or "").strip()
-    raw_images = list(job.get("images") or [])
-
-    if not raw_images and "/brosurler/" in page_url:
-        scraped_title, scraped_images = extract_page_images_and_title(page_url)
-        if not raw_title:
-            raw_title = scraped_title or job.get("slug", "")
-        raw_images = scraped_images
-
-    title = clean_title(raw_title)
-    market_key = extract_market_key(page_url, title)
-    brochure_id = extract_brochure_id(page_url)
-
-    filtered_images, seen_urls = [], set()
-    for u in raw_images:
-        clean_u = clean_image_url(u, page_url)
-        if not clean_u or clean_u in seen_urls or not is_same_brochure_url(clean_u, page_url, market_key, brochure_id):
-            continue
-        seen_urls.add(clean_u)
-        filtered_images.append(clean_u)
-
-    downloaded, seen_hashes = [], []
-    for img_url in filtered_images[:30]:
-        try:
-            img = download_image(img_url, page_url)
-            if is_duplicate_dhash(img, seen_hashes):
-                continue
-            downloaded.append(img)
-            if len(downloaded) >= 10:
-                break
-        except Exception as e:
-            print(f"[UYARI] Görsel indirilemedi ({img_url}): {e}")
-
-    if not downloaded:
-        manifest = {"status": "empty", "title": title, "duration": duration, "url": page_url, "posts": [], "stories": [], "story": ""}
-        with open(os.path.join(OUTPUT_DIR, "manifest.json"), "w", encoding="utf-8") as f:
-            json.dump(manifest, f, ensure_ascii=False, indent=2)
-        print("[TASARIM] İndirilebilir geçerli görsel bulunamadı; üretim atlandı.")
-        sys.exit(1)
-
-    post_paths = []
-    for idx, img in enumerate(downloaded, start=1):
-        out_path = os.path.join(OUTPUT_DIR, f"post_{idx}.jpg")
-        compose_clean_canvas(img, POST_SIZE, is_story=False).save(out_path, "JPEG", quality=95, subsampling=0, optimize=True)
-        post_paths.append(out_path)
-
-    story_paths = []
-    for idx, img in enumerate(downloaded[:MAX_STORY_PAGES], start=1):
-        story_path = os.path.join(OUTPUT_DIR, f"story_{idx}.jpg")
-        compose_clean_canvas(img, STORY_SIZE, is_story=True).save(story_path, "JPEG", quality=95, subsampling=0, optimize=True)
-        story_paths.append(story_path)
-
-    manifest = {
-        "status": "ready",
-        "title": title,
-        "duration": duration,
-        "url": page_url,
-        "posts": post_paths,
-        "stories": story_paths,
-        "story": story_paths[0] if story_paths else "",
-    }
-    with open(os.path.join(OUTPUT_DIR, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
-
-    print(f"[TASARIM] Hazır! {len(post_paths)} post ve {len(story_paths)} hikaye görseli oluşturuldu.")
-
-
-if __name__ == "__main__":
-    run_design_factory()
+    overlay = Image.new("
