@@ -34,7 +34,15 @@ jobs:
           pip install requests beautifulsoup4 pillow
 
       - name: Avci (Brosur Kuyrugu)
-        run: python scraper.py
+        run: |
+          if [ -f scraper.py ]; then
+            python scraper.py
+          elif [ -f avci.py ]; then
+            python avci.py
+          else
+            echo "Avci scripti bulunamadi."
+            exit 1
+          fi
 
       - name: Tasarim Fabrikasi
         run: python design_factory.py
@@ -43,6 +51,19 @@ jobs:
         run: |
           echo "=== MANIFEST ==="
           cat output_media/manifest.json || true
+
+      - name: Gorselleri Repoya Yukle (Yayin Oncesi)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f output_media/
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: yayin oncesi gorseller yuklendi"
+            git push
+            sleep 5
+          else
+            echo "Yuklenecek yeni gorsel yok."
+          fi
 
       - name: Yayin Motoru
         env:
